@@ -59,10 +59,11 @@ impl Kind {
     }
   }
 
-  /// One line saying that the numbers of the last list can be used now.
+  /// The numbers of the last list can be used now: three parts joined by `；`, so that a
+  /// narrow terminal can show one part per line.
   pub fn hint(self) -> String {
     format!(
-      "操作码代替最近一次 {} 列出的{}（每次查询后重新编号）：{} 后可直接写操作码",
+      "操作码代替最近一次 {} 列出的{}；每次查询后重新编号；{} 后可直接写操作码",
       self.query(),
       self.label(),
       self.used_by()

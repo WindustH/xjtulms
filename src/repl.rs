@@ -412,13 +412,15 @@ pub async fn run(mut parent: Cli) -> Result<()> {
         }
         for kind in codes::lock(&codes).take_fresh() {
           if explained.insert(kind) {
-            eprintln!(
-              "{}",
-              style.dim(&xjtulms::table::truncate(
-                &kind.hint(),
-                parent.width.unwrap_or(usize::MAX)
-              ))
-            );
+            // Three parts: one line when the terminal is wide enough, else one part per line.
+            let hint = kind.hint();
+            let parts: Vec<&str> = hint.split('；').collect();
+            let lines = xjtulms::table::sentence(&parts, parent.width)
+              .iter()
+              .map(|line| style.dim(line))
+              .collect::<Vec<_>>()
+              .join("\n");
+            eprintln!("{lines}");
           }
         }
       }
