@@ -52,6 +52,20 @@ fn errors_do_not_prevent_later_commands_and_quit_stops_input() {
 }
 
 #[test]
+fn an_operation_code_without_a_list_is_rejected_before_any_request() {
+  let out = repl("show 0\nq\n");
+  let errors = String::from_utf8_lossy(&out.stderr);
+  // A failed command still fails a piped REPL at the end.
+  assert!(!out.status.success());
+  assert!(errors.contains("操作码 0 还没有对应的作业 ID：先运行 hw"));
+  assert!(
+    !errors.contains("未登录"),
+    "no request is made for a bad code"
+  );
+  assert!(out.stdout.is_empty());
+}
+
+#[test]
 fn stdin_password_login_cannot_swallow_following_repl_commands() {
   let out = repl("login --username example --password-stdin\nh\nq\n");
   let errors = String::from_utf8_lossy(&out.stderr);

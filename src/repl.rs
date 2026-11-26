@@ -1,6 +1,6 @@
 //! Small interactive frontend: aliases become ordinary CLI commands.
 //! No shell execution, no implicit submission, no on-disk command history.
-use crate::{Cli, Command, run_with_cancel};
+use crate::{AssignmentCommand, Cli, Command, MaterialCommand, RecordingCommand, run_with_cancel};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use rustyline::{
@@ -12,7 +12,10 @@ use std::{
   io::{self, IsTerminal},
 };
 use unicode_width::UnicodeWidthStr;
-use xjtulms::style::{self, Style};
+use xjtulms::{
+  codes,
+  style::{self, Style},
+};
 
 const HELP: &str = r#"短命令（尖括号内容请替换为真实 ID）：
   c [--search 关键词] [--all]     本学期进行中的课程；--all 包含历史课程
@@ -29,6 +32,8 @@ const HELP: &str = r#"短命令（尖括号内容请替换为真实 ID）：
   v <课程ID>                     录像列表
   vs <录像ID>                    查看可用机位
   vd <录像ID> [--track all]       下载录像；默认电脑/PPT 画面
+    列表最左一列是操作码（0、1、2…），可代替对应的 ID，每次查询后重新编号：
+    hw/m/v 的课程、show/his/send 的作业、md --id 的课件、vs/vd 的录像各用各的编号
   me                             登录状态
   login [-u 学号] / logout       登录 / 删除本机会话
   h / help / ?                   查看本帮助；h hw 查看某条命令选项
@@ -94,6 +99,52 @@ const ALIASES: &[Alias] = &[
     command: &["status"],
   },
 ];
+
+/// Replaces the operation codes of a command by the IDs of the lists the last queries showed.
+/// Returns (kind, code, ID) for every number that stood for something else.
+fn resolve_codes(cli: &mut Cli, codes: &codes::Shared) -> Result<Vec<(codes::Kind, u64, u64)>> {
+  let locked = codes::lock(codes);
+  let lists = &*locked;
+  let mut used = Vec::new();
+  let mut swap = |kind, argument: &mut u64| -> Result<()> {
+    let id = lists.resolve(kind, *argument).map_err(anyhow::Error::msg)?;
+    if id != *argument {
+      used.push((kind, *argument, id));
+      *argument = id;
+    }
+    Ok(())
+  };
+  match &mut cli.command {
+    Command::Assignments { command } => match command {
+      AssignmentCommand::List {
+        course_id: Some(course_id),
+        ..
+      } => swap(codes::Kind::Course, course_id)?,
+      AssignmentCommand::Show { activity_id }
+      | AssignmentCommand::History { activity_id }
+      | AssignmentCommand::Submit { activity_id, .. } => swap(codes::Kind::Homework, activity_id)?,
+      _ => {}
+    },
+    Command::Materials { command } => match command {
+      MaterialCommand::List { course_id } => swap(codes::Kind::Course, course_id)?,
+      // `--all` downloads every file, so there is no file code to replace.
+      MaterialCommand::Download { course_id, id, .. } => {
+        swap(codes::Kind::Course, course_id)?;
+        if let Some(id) = id {
+          swap(codes::Kind::Material, id)?;
+        }
+      }
+    },
+    Command::Recordings { command } => match command {
+      RecordingCommand::List { course_id } => swap(codes::Kind::Course, course_id)?,
+      RecordingCommand::Sources { lesson_id } | RecordingCommand::Download { lesson_id, .. } => {
+        swap(codes::Kind::Recording, lesson_id)?
+      }
+    },
+    _ => {}
+  }
+  Ok(used)
+}
 
 enum Input {
   Empty,
@@ -167,6 +218,7 @@ fn parse_line(line: &str, parent: &Cli) -> Result<Input> {
   cli.json |= parent.json;
   cli.pretty |= parent.pretty;
   cli.width = parent.width;
+  cli.codes = parent.codes.clone();
   Ok(Input::Command(Box::new(cli)))
 }
 
@@ -309,6 +361,10 @@ pub async fn run(mut parent: Cli) -> Result<()> {
   if interactive {
     eprintln!("{}", banner(style, terminal_columns(editor.as_mut())));
   }
+  // The operation codes of the lists this session has shown; each kind is explained once.
+  let codes: codes::Shared = Default::default();
+  parent.codes = codes.clone();
+  let mut explained = std::collections::HashSet::new();
   let mut had_errors = false;
   loop {
     let line = if let Some(editor) = editor.as_mut() {
@@ -332,15 +388,38 @@ pub async fn run(mut parent: Cli) -> Result<()> {
       Ok(Input::Help) => eprintln!("{}", highlight_help(HELP, style)),
       Ok(Input::Exit) => break,
       Ok(Input::Message(message)) => eprint!("{message}"),
-      Ok(Input::Command(cli)) => {
+      Ok(Input::Command(mut cli)) => {
+        let substituted = match resolve_codes(&mut cli, &codes) {
+          Ok(substituted) => substituted,
+          Err(error) => {
+            eprintln!("{}：{error:#}", style.bold_red("错误"));
+            had_errors = true;
+            continue;
+          }
+        };
         if !matches!(cli.command, Command::Login { .. }) {
           if let Some(editor) = editor.as_mut() {
             editor.add_history_entry(line.as_str())?;
           }
         }
+        for (kind, code, id) in substituted {
+          let note = format!("操作码 {code} → {} {id}", kind.label());
+          eprintln!("{}", style.dim(&note));
+        }
         if let Err(error) = run_with_cancel(*cli).await {
           eprintln!("{}：{error:#}", style.bold_red("错误"));
           had_errors = true;
+        }
+        for kind in codes::lock(&codes).take_fresh() {
+          if explained.insert(kind) {
+            eprintln!(
+              "{}",
+              style.dim(&xjtulms::table::truncate(
+                &kind.hint(),
+                parent.width.unwrap_or(usize::MAX)
+              ))
+            );
+          }
         }
       }
       Err(error) => {
@@ -359,7 +438,6 @@ pub async fn run(mut parent: Cli) -> Result<()> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{AssignmentCommand, MaterialCommand, RecordingCommand};
   use std::path::PathBuf;
 
   fn parent() -> Cli {
@@ -368,6 +446,7 @@ mod tests {
       session_file: Some(PathBuf::from("parent-session.json")),
       pretty: false,
       width: None,
+      codes: Default::default(),
       command: Command::Repl,
     }
   }
@@ -612,6 +691,107 @@ mod tests {
     assert_eq!(
       PromptStyle(Style::PLAIN).highlight_prompt("lms> ", true),
       "lms> "
+    );
+  }
+
+  #[test]
+  fn operation_codes_stand_for_the_ids_of_the_last_lists() {
+    let codes: codes::Shared = Default::default();
+    {
+      let mut lists = codes::lock(&codes);
+      lists.set(codes::Kind::Course, vec![33608, 33599]);
+      lists.set(codes::Kind::Homework, vec![1825034, 1748777]);
+      lists.set(codes::Kind::Material, vec![8916062]);
+      lists.set(codes::Kind::Recording, vec![1823735]);
+    }
+    let homework = codes::Kind::Homework;
+    let course = codes::Kind::Course;
+    let mut cli = command("show 1");
+    assert_eq!(
+      resolve_codes(&mut cli, &codes).unwrap(),
+      vec![(homework, 1, 1748777)]
+    );
+    assert!(matches!(
+      cli.command,
+      Command::Assignments {
+        command: AssignmentCommand::Show {
+          activity_id: 1748777
+        }
+      }
+    ));
+    for line in ["his 0", "send 0 --dry-run --comment x"] {
+      let mut cli = command(line);
+      assert_eq!(resolve_codes(&mut cli, &codes).unwrap().len(), 1);
+      assert!(matches!(
+        cli.command,
+        Command::Assignments {
+          command: AssignmentCommand::Show {
+            activity_id: 1825034
+          } | AssignmentCommand::History {
+            activity_id: 1825034
+          } | AssignmentCommand::Submit {
+            activity_id: 1825034,
+            ..
+          }
+        }
+      ));
+    }
+    // The same number is a course for `hw`, `m` and `v`.
+    for line in ["hw 0", "m 0", "v 0"] {
+      let mut cli = command(line);
+      assert_eq!(
+        resolve_codes(&mut cli, &codes).unwrap(),
+        vec![(course, 0, 33608)]
+      );
+    }
+    // `md` takes a course code and, after --id, a material code.
+    let mut cli = command("md 1 --id 0");
+    assert_eq!(
+      resolve_codes(&mut cli, &codes).unwrap(),
+      vec![(course, 1, 33599), (codes::Kind::Material, 0, 8916062)]
+    );
+    assert!(matches!(
+      cli.command,
+      Command::Materials {
+        command: MaterialCommand::Download {
+          course_id: 33599,
+          id: Some(8916062),
+          ..
+        }
+      }
+    ));
+    for line in ["vs 0", "vd 0"] {
+      let mut cli = command(line);
+      assert_eq!(
+        resolve_codes(&mut cli, &codes).unwrap(),
+        vec![(codes::Kind::Recording, 0, 1823735)]
+      );
+    }
+    // A real ID is left alone, and so is a command without IDs.
+    let mut cli = command("show 1789493");
+    assert!(resolve_codes(&mut cli, &codes).unwrap().is_empty());
+    let mut cli = command("hw --include-submitted");
+    assert!(resolve_codes(&mut cli, &codes).unwrap().is_empty());
+    let mut cli = command("md 0 --all");
+    assert_eq!(
+      resolve_codes(&mut cli, &codes).unwrap(),
+      vec![(course, 0, 33608)]
+    );
+  }
+
+  #[test]
+  fn an_unknown_operation_code_is_an_error_before_any_request() {
+    let codes: codes::Shared = Default::default();
+    codes::lock(&codes).set(codes::Kind::Homework, vec![1825034]);
+    let mut cli = command("show 1");
+    assert_eq!(
+      resolve_codes(&mut cli, &codes).unwrap_err().to_string(),
+      "操作码 1 超出范围：最近一次 hw 共列出 1 项（0–0）"
+    );
+    let mut cli = command("v 0");
+    assert_eq!(
+      resolve_codes(&mut cli, &codes).unwrap_err().to_string(),
+      "操作码 0 还没有对应的课程 ID：先运行 c"
     );
   }
 

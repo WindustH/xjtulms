@@ -127,6 +127,72 @@ pub fn truncate(text: &str, width: usize) -> String {
   out
 }
 
+/// `text` split into lines of at most `width` display columns. Chinese text may break between
+/// any two characters; a Latin word moves to the next line as a whole unless it is longer than
+/// a line. Empty lines are kept.
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+  let width = width.max(1);
+  let mut out = Vec::new();
+  for paragraph in text.split('\n') {
+    // Pieces: a Latin word, or one other character; `space` tells whether the source had a
+    // separator in front of the piece.
+    let mut pieces: Vec<(String, bool)> = Vec::new();
+    let mut space = false;
+    for c in paragraph.chars() {
+      if c == ' ' {
+        space = !pieces.is_empty();
+      } else if c.is_ascii_graphic() && !space {
+        match pieces.last_mut() {
+          Some((word, _)) if word.chars().all(|c| c.is_ascii_graphic()) => {
+            word.push(c);
+          }
+          _ => pieces.push((c.to_string(), false)),
+        }
+      } else {
+        pieces.push((c.to_string(), space));
+        space = false;
+      }
+    }
+    let mut line = String::new();
+    let mut used = 0;
+    for (piece, space) in pieces {
+      let width_of = piece.width();
+      if used > 0 && used + usize::from(space) + width_of > width {
+        out.push(std::mem::take(&mut line));
+        used = 0;
+      }
+      if used > 0 && space {
+        line.push(' ');
+        used += 1;
+      }
+      // A piece longer than a line is cut between its characters.
+      for c in piece.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w > width {
+          out.push(std::mem::take(&mut line));
+          used = 0;
+        }
+        line.push(c);
+        used += w;
+      }
+    }
+    out.push(line);
+  }
+  out
+}
+
+/// A note made of parts joined by `；`. When the terminal is too narrow for one line, each
+/// part gets its own line (cut to the width), so the note itself never wraps.
+pub fn sentence(parts: &[&str], width: Option<usize>) -> Vec<String> {
+  let joined = parts.join("；");
+  let room = width.map_or(usize::MAX, |w| w.saturating_sub(1).max(1));
+  if joined.width() <= room {
+    vec![joined]
+  } else {
+    parts.iter().map(|part| truncate(part, room)).collect()
+  }
+}
+
 /// Narrow the columns until the whole row fits `limit` display columns. Flexible columns give
 /// way first, in proportion to their natural width; if that is not enough (a very narrow
 /// terminal) every column is shaved, widest first.
@@ -451,6 +517,21 @@ mod tests {
     // An empty cell stays empty (no escape sequences) and the layout does not change.
     assert_eq!(plain(&colored), table.render(Style::PLAIN, None));
     assert!(!table.render(Style::PLAIN, None).contains('\x1b'));
+  }
+
+  #[test]
+  fn wrap_breaks_chinese_anywhere_and_latin_at_spaces() {
+    assert_eq!(wrap("aa bb cc", 5), ["aa bb", "cc"]);
+    assert_eq!(wrap("操作系统原理", 6), ["操作系", "统原理"]);
+    // A word longer than the line is split; an empty text is one empty line.
+    assert_eq!(wrap("abcdefgh", 3), ["abc", "def", "gh"]);
+    assert_eq!(wrap("", 10), [""]);
+    assert_eq!(wrap("a\n\nb", 10), ["a", "", "b"]);
+    // The separator is kept when the next word fits on the line, dropped at a break.
+    assert_eq!(wrap("操作系统 ch11 作业", 13), ["操作系统 ch11", "作业"]);
+    assert_eq!(wrap("操作系统 ch11 作业", 12), ["操作系统", "ch11 作业"]);
+    assert_eq!(wrap("a  b", 10), ["a b"]);
+    assert_eq!(wrap("abc", 0), ["a", "b", "c"]);
   }
 
   #[test]

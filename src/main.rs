@@ -12,12 +12,13 @@ use unicode_width::UnicodeWidthStr;
 use xjtulms::{
   api::LmsClient,
   auth,
+  codes::{self, Kind},
   download::{download, safe_filename},
   model::{self, terminal_text, text},
   session::{self, Session},
   style::Style,
   submission::{Submission, check_assignment},
-  table::{Cell, Column, Emphasis, Table, Tone, truncate},
+  table::{Cell, Column, Emphasis, Table, Tone, sentence, truncate, wrap},
 };
 use zeroize::Zeroizing;
 
@@ -40,6 +41,9 @@ struct Cli {
   /// 终端列数（REPL 每次执行命令前刷新）：对齐表格不超出这个宽度
   #[arg(skip)]
   width: Option<usize>,
+  /// 操作码（由 REPL 设置）：最近一次查询结果的行号，可代替对应的 ID
+  #[arg(skip)]
+  codes: codes::Shared,
   #[command(subcommand)]
   command: Command,
 }
@@ -313,6 +317,7 @@ async fn run(cli: Cli) -> Result<()> {
     &cli.command,
     cli.json,
     View::new(cli.pretty, cli.width),
+    &cli.codes,
   )
   .await;
   // Preserve rotated LMS cookies even after a read or a partially failed operation.
@@ -359,13 +364,7 @@ impl View {
 /// A dim note made of parts joined by `；`. When the terminal is too narrow for one line,
 /// each part gets its own line (cut to the width), so the note itself never wraps.
 fn note(parts: &[&str], style: Style, width: Option<usize>) -> String {
-  let joined = parts.join("；");
-  let room = width.map_or(usize::MAX, |w| w.saturating_sub(1).max(1));
-  let lines: Vec<String> = if joined.width() <= room {
-    vec![joined]
-  } else {
-    parts.iter().map(|part| truncate(part, room)).collect()
-  };
+  let lines = sentence(parts, width);
   lines
     .iter()
     .map(|line| style.dim(line))
@@ -395,7 +394,22 @@ fn print_table(table: &Table, view: View, empty: &str) {
   }
 }
 
-async fn execute(client: &LmsClient, command: &Command, as_json: bool, view: View) -> Result<()> {
+/// IDs of a list in display order; the REPL numbers them 0, 1, 2, … as operation codes.
+fn ids_of(list: &[Value]) -> Vec<u64> {
+  list.iter().filter_map(|v| v["id"].as_u64()).collect()
+}
+
+fn remember(codes: &codes::Shared, kind: Kind, ids: Vec<u64>) {
+  codes::lock(codes).set(kind, ids);
+}
+
+async fn execute(
+  client: &LmsClient,
+  command: &Command,
+  as_json: bool,
+  view: View,
+  codes: &codes::Shared,
+) -> Result<()> {
   match command {
     Command::Status => show_profile(&client.profile().await?, as_json, view)?,
     Command::Courses { search, all } => {
@@ -407,6 +421,7 @@ async fn execute(client: &LmsClient, command: &Command, as_json: bool, view: Vie
             .contains(&query.to_lowercase())
         });
       }
+      remember(codes, Kind::Course, ids_of(&courses));
       if as_json {
         json_output(&courses)?;
       } else if view.aligned {
@@ -436,22 +451,29 @@ async fn execute(client: &LmsClient, command: &Command, as_json: bool, view: Vie
         );
       }
     }
-    Command::Assignments { command } => assignments(client, command, as_json, view).await?,
-    Command::Materials { command } => materials(client, command, as_json, view).await?,
-    Command::Recordings { command } => recordings(client, command, as_json, view).await?,
+    Command::Assignments { command } => assignments(client, command, codes, as_json, view).await?,
+    Command::Materials { command } => materials(client, command, codes, as_json, view).await?,
+    Command::Recordings { command } => recordings(client, command, codes, as_json, view).await?,
     Command::Login { .. } | Command::Logout | Command::Repl => unreachable!(),
   }
   Ok(())
 }
 
+/// The first column of every REPL table: the row's operation code.
+fn code_column() -> Column {
+  Column::right("操作码")
+}
+
 fn course_table(courses: &[Value]) -> Table {
   let mut table = Table::new(&[
+    code_column(),
     Column::left("课程 ID").tone(Tone::Cyan),
     Column::flex("课程名称").tone(Tone::Blue),
     Column::flex("所属学期").tone(Tone::Magenta),
   ]);
-  for c in courses {
+  for (i, c) in courses.iter().enumerate() {
     table.push(vec![
+      Cell::new(i.to_string()),
       Cell::new(text(c, "id")),
       Cell::new(terminal_text(&text(c, "name"))),
       Cell::new(terminal_text(&model::semester_label(c))),
@@ -519,7 +541,7 @@ fn assignment_columns() -> Vec<Column> {
 }
 
 fn assignment_table(list: &[Value], by_course: bool, now: chrono::DateTime<chrono::Utc>) -> Table {
-  let mut columns = Vec::new();
+  let mut columns = vec![code_column()];
   if by_course {
     columns.extend([
       Column::left("课程 ID").tone(Tone::Cyan),
@@ -529,8 +551,8 @@ fn assignment_table(list: &[Value], by_course: bool, now: chrono::DateTime<chron
   columns.extend(assignment_columns());
   let mut table = Table::new(&columns);
   let mut course = None;
-  for a in list {
-    let mut row = Vec::new();
+  for (i, a) in list.iter().enumerate() {
+    let mut row = vec![Cell::new(i.to_string())];
     if by_course {
       // The list is grouped by course: show the course only when it changes.
       let id = text(a, "course_id");
@@ -559,9 +581,313 @@ fn assignment_table(list: &[Value], by_course: bool, now: chrono::DateTime<chron
   table
 }
 
+/// One submission as it is shown to people.
+struct SubmissionFacts {
+  time: String,
+  version: &'static str,
+  score: Option<String>,
+  uploads: Vec<(String, String, u64)>,
+  comment: String,
+  instructor_comment: String,
+}
+
+/// The score once the teacher has given one: the server sends a number or a string.
+fn score_text(v: &Value) -> Option<String> {
+  match v {
+    Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+    Value::Number(n) => Some(n.to_string()),
+    _ => None,
+  }
+}
+
+fn human_bytes(bytes: u64) -> String {
+  const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+  let mut value = bytes as f64;
+  let mut unit = 0;
+  while value >= 1024.0 && unit + 1 < UNITS.len() {
+    value /= 1024.0;
+    unit += 1;
+  }
+  if unit == 0 {
+    format!("{bytes} B")
+  } else {
+    format!("{value:.2} {}", UNITS[unit])
+  }
+}
+
+/// (ID, name, size) of the files attached to a homework or to a submission.
+fn uploads_of(v: &Value) -> Vec<(String, String, u64)> {
+  v.as_array()
+    .map(|list| {
+      list
+        .iter()
+        .map(|u| {
+          (
+            text(u, "id"),
+            terminal_text(&text(u, "name")),
+            u["size"].as_u64().unwrap_or(0),
+          )
+        })
+        .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn submission_facts(s: &Value) -> SubmissionFacts {
+  let version = if s["is_draft"] == true {
+    "草稿"
+  } else if s["is_redo"] == true {
+    "退回重做"
+  } else if s["is_in_review"] == true {
+    "互评中"
+  } else if s["is_latest_version"] == true {
+    "最新版本"
+  } else {
+    "历史版本"
+  };
+  SubmissionFacts {
+    time: model::beijing_time(&s["submitted_at"]),
+    version,
+    score: score_text(&s["score"]),
+    uploads: uploads_of(&s["uploads"]),
+    comment: terminal_text(&model::plain_html(s["comment"].as_str().unwrap_or(""))),
+    instructor_comment: terminal_text(&model::plain_html(
+      s["instructor_comment"].as_str().unwrap_or(""),
+    )),
+  }
+}
+
+/// An attachment as `ID  name (size)`: the size is dim and the line stays within `room`.
+fn listed(id: &str, name: &str, size: Option<u64>, style: Style, room: usize) -> String {
+  let plain = format!("{id}  {name}");
+  let note = size.map_or_else(String::new, |size| format!("  ({})", human_bytes(size)));
+  if plain.width() + note.width() <= room {
+    format!("{plain}{}", style.dim(&note))
+  } else {
+    truncate(&format!("{plain}{note}"), room)
+  }
+}
+
+/// Lines of a labelled block. The first one starts with the bold label (padded to `width`
+/// columns), the others are indented under the value; no line is wider than `room`.
+fn labelled(
+  out: &mut Vec<String>,
+  label: &str,
+  width: usize,
+  indent: usize,
+  lines: &[(String, Emphasis)],
+  room: usize,
+  style: Style,
+) {
+  let budget = room.saturating_sub(indent + width + 2);
+  for (i, (text, emphasis)) in lines.iter().enumerate() {
+    let value = emphasis.paint(style, &truncate(text, budget));
+    let lead = " ".repeat(indent + if i == 0 { 0 } else { width + 2 });
+    if i == 0 {
+      let pad = " ".repeat(width - label.width());
+      out.push(format!("{lead}{}{pad}  {value}", style.bold(label)));
+    } else {
+      out.push(format!("{lead}{value}"));
+    }
+  }
+}
+
+/// `show` in the REPL: the homework and my submission as labelled text instead of raw JSON.
+fn assignment_detail(a: &Value, submitted: &Value, activity_id: u64, view: View) -> String {
+  let style = view.style;
+  let room = view.width.map_or(usize::MAX, |w| w.saturating_sub(1));
+  let (_, emphasis) = assignment_status(a, chrono::Utc::now());
+  let mine = submission_facts(submitted);
+  let is_submitted = !submitted["id"].is_null();
+  let mut status = String::from(if is_submitted {
+    "已提交"
+  } else {
+    "未提交"
+  });
+  if is_submitted {
+    if let Some(score) = &mine.score {
+      status.push_str(&format!(" · 得分 {score}"));
+    }
+    if let Some(n) = a["user_submit_count"].as_u64() {
+      status.push_str(&format!(" · 提交 {n} 次"));
+    }
+    if a["data"]["allow_retract"] == true {
+      status.push_str(" · 可撤回");
+    }
+  } else {
+    match emphasis {
+      Emphasis::Red => status.push_str("（已过截止时间）"),
+      Emphasis::Yellow => status.push_str("（三天内截止）"),
+      _ => {}
+    }
+  }
+  let title = format!("{}  [{activity_id}]", terminal_text(&text(a, "title")));
+  let mut out = vec![truncate(&title, room)];
+  let head = [
+    ("状态", status, emphasis),
+    (
+      "开始",
+      model::beijing_time(&a["start_time"]),
+      Emphasis::Plain,
+    ),
+    (
+      "截止",
+      model::beijing_time(model::deadline(a)),
+      deadline_emphasis(emphasis),
+    ),
+  ];
+  for (label, value, color) in head {
+    labelled(&mut out, label, 4, 0, &[(value, color)], room, style);
+  }
+  // The problem statement is prose: it wraps at the terminal width instead of being cut.
+  let description: Vec<String> = model::plain_html(a["data"]["description"].as_str().unwrap_or(""))
+    .lines()
+    .flat_map(|line| wrap(&terminal_text(line), room.saturating_sub(2)))
+    .collect();
+  out.push(String::new());
+  out.push(style.bold("题目"));
+  if description.is_empty() {
+    let note = format!("  {}", style.dim("（无文字说明，题目见附件）"));
+    out.push(truncate(&note, room));
+  } else {
+    out.extend(description.iter().map(|line| format!("  {line}")));
+  }
+  let attachments = uploads_of(&a["uploads"]);
+  out.push(String::new());
+  out.push(style.bold("题目附件"));
+  if attachments.is_empty() {
+    out.push(truncate(&format!("  {}", style.dim("无")), room));
+  } else {
+    out.extend(attachments.iter().map(|(id, name, size)| {
+      format!(
+        "  {}",
+        listed(id, name, Some(*size), style, room.saturating_sub(2))
+      )
+    }));
+  }
+  out.push(String::new());
+  out.push(style.bold("我的提交"));
+  if !is_submitted {
+    out.push(truncate("  尚未提交", room));
+  } else {
+    let header = format!(
+      "#{}  {}  {}",
+      text(submitted, "id"),
+      mine.time,
+      mine.version
+    );
+    out.push(format!("  {}", truncate(&header, room.saturating_sub(2))));
+    let width = if mine.instructor_comment.is_empty() {
+      4
+    } else {
+      8
+    };
+    let body = room.saturating_sub(width + 4);
+    let comment: Vec<(String, Emphasis)> = if mine.comment.is_empty() {
+      vec![("（无）".to_owned(), Emphasis::Dim)]
+    } else {
+      wrap(&mine.comment, body)
+        .into_iter()
+        .map(|line| (line, Emphasis::Plain))
+        .collect()
+    };
+    labelled(&mut out, "说明", width, 2, &comment, room, style);
+    if mine.uploads.is_empty() {
+      labelled(
+        &mut out,
+        "附件",
+        width,
+        2,
+        &[("无".to_owned(), Emphasis::Dim)],
+        room,
+        style,
+      );
+    } else {
+      let pad = " ".repeat(width - 4);
+      for (i, (id, name, size)) in mine.uploads.iter().enumerate() {
+        let prefix = if i == 0 {
+          format!("  {}{pad}  ", style.bold("附件"))
+        } else {
+          " ".repeat(width + 4)
+        };
+        let line = listed(id, name, Some(*size), style, room.saturating_sub(width + 4));
+        out.push(format!("{prefix}{line}"));
+      }
+    }
+    let grade = mine.score.clone().unwrap_or_else(|| "尚未评阅".to_owned());
+    let color = if mine.score.is_some() {
+      Emphasis::Green
+    } else {
+      Emphasis::Plain
+    };
+    labelled(&mut out, "评分", width, 2, &[(grade, color)], room, style);
+    if !mine.instructor_comment.is_empty() {
+      let lines: Vec<(String, Emphasis)> = wrap(&mine.instructor_comment, body)
+        .into_iter()
+        .map(|line| (line, Emphasis::Plain))
+        .collect();
+      labelled(&mut out, "教师评语", width, 2, &lines, room, style);
+    }
+  }
+  let hint = truncate(&format!("完整数据：show {activity_id} --json"), room);
+  out.push(style.dim(&hint));
+  let mut text = out.join("\n");
+  text.push('\n');
+  text
+}
+
+/// `history` in the REPL: one row per submission, newest first.
+fn submission_table(history: &Value) -> Table {
+  let mut list: Vec<Value> = history["list"].as_array().cloned().unwrap_or_default();
+  list.sort_by_key(|x| std::cmp::Reverse(text(x, "submitted_at")));
+  let has_comment = list.iter().any(|s| {
+    s["instructor_comment"]
+      .as_str()
+      .is_some_and(|c| !c.trim().is_empty())
+  });
+  let mut columns = vec![
+    Column::left("提交 ID").tone(Tone::Cyan),
+    Column::left("提交时间（北京时间）").tone(Tone::Magenta),
+    Column::left("版本"),
+    Column::right("得分"),
+    Column::right("附件数"),
+    Column::flex("说明"),
+  ];
+  if has_comment {
+    columns.push(Column::flex("教师评语"));
+  }
+  let mut table = Table::new(&columns);
+  for s in &list {
+    let facts = submission_facts(s);
+    let mut version = facts.version.to_owned();
+    if s["can_retract"] == true {
+      version.push_str(" · 可撤回");
+    }
+    let color = if facts.score.is_some() {
+      Emphasis::Green
+    } else {
+      Emphasis::Plain
+    };
+    let mut row = vec![
+      Cell::new(text(s, "id")),
+      Cell::new(facts.time),
+      Cell::new(version),
+      Cell::emphasized(facts.score.clone().unwrap_or_else(|| "—".to_owned()), color),
+      Cell::new(facts.uploads.len().to_string()),
+      Cell::new(facts.comment),
+    ];
+    if has_comment {
+      row.push(Cell::new(facts.instructor_comment));
+    }
+    table.push(row);
+  }
+  table
+}
+
 async fn assignments(
   client: &LmsClient,
   command: &AssignmentCommand,
+  codes: &codes::Shared,
   as_json: bool,
   view: View,
 ) -> Result<()> {
@@ -575,6 +901,7 @@ async fn assignments(
       // Unfinished (unsubmitted) homework is the default; `--pending` is kept for older scripts.
       let pending_only = !*include_submitted || *pending;
       let (list, hidden) = assignment_list(client, *course_id, pending_only, *all).await?;
+      remember(codes, Kind::Homework, ids_of(&list));
       if as_json {
         json_output(&list)?;
       } else if view.aligned {
@@ -639,6 +966,9 @@ async fn assignments(
       let submitted = client.my_submission(*activity_id).await?;
       if as_json {
         json_output(&json!({"activity":a,"my_submission":submitted}))?;
+      } else if view.aligned {
+        // The REPL shows labelled text; one-shot commands keep the JSON for scripts.
+        print!("{}", assignment_detail(&a, &submitted, *activity_id, view));
       } else {
         let (_, emphasis) = assignment_status(&a, chrono::Utc::now());
         let due =
@@ -675,7 +1005,12 @@ async fn assignments(
       }
     }
     AssignmentCommand::History { activity_id } => {
-      json_output(&client.submission_history(*activity_id).await?)?;
+      let history = client.submission_history(*activity_id).await?;
+      if as_json || !view.aligned {
+        json_output(&history)?;
+      } else {
+        print_table(&submission_table(&history), view, "没有提交记录。");
+      }
     }
     AssignmentCommand::Submit {
       activity_id,
@@ -768,12 +1103,14 @@ async fn assignments(
 
 fn material_table(files: &[model::Material]) -> Table {
   let mut table = Table::new(&[
+    code_column(),
     Column::left("文件 ID").tone(Tone::Cyan),
     Column::right("字节数"),
     Column::flex("文件名"),
   ]);
-  for file in files {
+  for (i, file) in files.iter().enumerate() {
     table.push(vec![
+      Cell::new(i.to_string()),
       Cell::new(file.id.to_string()),
       Cell::new(file.size.to_string()),
       Cell::new(terminal_text(&file.name)),
@@ -784,12 +1121,14 @@ fn material_table(files: &[model::Material]) -> Table {
 
 fn recording_table(activities: &[Value]) -> Table {
   let mut table = Table::new(&[
+    code_column(),
     Column::left("录像活动 ID").tone(Tone::Cyan),
     Column::left("开始时间（北京时间）").tone(Tone::Magenta),
     Column::flex("标题"),
   ]);
-  for a in activities {
+  for (i, a) in activities.iter().enumerate() {
     table.push(vec![
+      Cell::new(i.to_string()),
       Cell::new(text(a, "id")),
       Cell::new(model::beijing_time(&a["start_time"])),
       Cell::new(terminal_text(&text(a, "title"))),
@@ -816,6 +1155,7 @@ fn validate_file(path: &Path) -> Result<()> {
 async fn materials(
   client: &LmsClient,
   command: &MaterialCommand,
+  codes: &codes::Shared,
   as_json: bool,
   view: View,
 ) -> Result<()> {
@@ -825,6 +1165,11 @@ async fn materials(
   let mut list = model::materials(&client.activities(course).await?);
   match command {
     MaterialCommand::List { .. } => {
+      remember(
+        codes,
+        Kind::Material,
+        list.iter().map(|file| file.id).collect(),
+      );
       if as_json {
         json_output(&list)?;
       } else if view.aligned {
@@ -888,6 +1233,7 @@ async fn materials(
 async fn recordings(
   client: &LmsClient,
   command: &RecordingCommand,
+  codes: &codes::Shared,
   as_json: bool,
   view: View,
 ) -> Result<()> {
@@ -899,6 +1245,7 @@ async fn recordings(
         .into_iter()
         .filter(|a| a["type"] == "lesson")
         .collect();
+      remember(codes, Kind::Recording, ids_of(&list));
       if as_json {
         json_output(&list)?;
       } else if view.aligned {
@@ -1148,6 +1495,143 @@ mod tests {
       .with_timezone(&chrono::Utc)
   }
 
+  fn shown(activity: Value, submitted: Value, width: Option<usize>) -> String {
+    assignment_detail(
+      &activity,
+      &submitted,
+      1789493,
+      View {
+        aligned: true,
+        style: Style::PLAIN,
+        width,
+      },
+    )
+  }
+
+  fn homework_fixture(deadline: &str) -> Value {
+    json!({
+      "id":1789493,"course_id":33608,"type":"homework","title":"ch11-File-System-Implementation",
+      "start_time":"2026-11-19T04:00:00Z","deadline":deadline,"submitted":false,"user_submit_count":1,
+      "data":{"description":"<p>第一题：说明 FAT 的结构。</p><p>第二题：比较位示图。</p>","allow_retract":true},
+      "uploads":[{"id":8916062,"name":"ch11.pdf","size":3194630}]
+    })
+  }
+
+  fn my_submission() -> Value {
+    json!({"id":2364509,"submitted_at":"2026-11-26T09:37:55Z","is_latest_version":true,"score":null,
+      "comment":"操作系统 ch11 作业","instructor_comment":null,
+      "uploads":[{"id":9539582,"name":"作业.pdf","size":1139347}]})
+  }
+
+  #[test]
+  fn show_in_the_repl_is_labelled_text_not_json() {
+    let text = shown(
+      homework_fixture("2026-11-26T15:59:00Z"),
+      my_submission(),
+      None,
+    );
+    assert!(text.starts_with("ch11-File-System-Implementation  [1789493]\n"));
+    assert!(text.contains("\n状态  已提交 · 提交 1 次 · 可撤回\n"));
+    assert!(text.contains("\n开始  2026-11-19 12:00:00 +08:00\n"));
+    assert!(text.contains("\n截止  2026-11-26 23:59:00 +08:00\n"));
+    assert!(text.contains("\n题目\n  第一题：说明 FAT 的结构。\n  第二题：比较位示图。\n"));
+    assert!(text.contains("\n题目附件\n  8916062  ch11.pdf  (3.05 MB)\n"));
+    assert!(text.contains("\n我的提交\n  #2364509  2026-11-26 17:37:55 +08:00  最新版本\n"));
+    assert!(text.contains("\n  说明  操作系统 ch11 作业\n"));
+    assert!(text.contains("\n  附件  9539582  作业.pdf  (1.09 MB)\n"));
+    assert!(text.contains("\n  评分  尚未评阅\n"));
+    assert!(text.ends_with("\n完整数据：show 1789493 --json\n"));
+    assert!(!text.contains("教师评语"));
+    assert!(!text.contains('{'), "no raw JSON in the REPL view");
+    // A score and a teacher comment replace "尚未评阅" and widen the labels.
+    let mut graded = my_submission();
+    graded["score"] = json!(95);
+    graded["instructor_comment"] = json!("<p>写得很好</p>");
+    let text = shown(homework_fixture("2026-11-26T15:59:00Z"), graded, None);
+    assert!(text.contains("\n状态  已提交 · 得分 95 · 提交 1 次 · 可撤回\n"));
+    assert!(text.contains("\n  评分      95\n"));
+    assert!(text.contains("\n  教师评语  写得很好\n"));
+  }
+
+  #[test]
+  fn show_without_a_submission_says_so_and_keeps_the_deadline_urgency() {
+    // A far-away deadline is never urgent, whatever the day the test runs on.
+    let text = shown(homework_fixture("2099-01-01T15:59:00Z"), Value::Null, None);
+    assert!(text.contains("\n状态  未提交\n"));
+    assert!(text.contains("\n我的提交\n  尚未提交\n"));
+    assert!(!text.contains("（无文字说明，题目见附件）"));
+    assert!(!text.contains('#'), "no submission header");
+    // An empty statement and no attachment are said in words instead of left blank.
+    let mut bare = homework_fixture("2099-01-01T15:59:00Z");
+    bare["data"]["description"] = json!("");
+    bare["uploads"] = json!([]);
+    let text = shown(bare, Value::Null, None);
+    assert!(text.contains("\n题目\n  （无文字说明，题目见附件）\n"));
+    assert!(text.contains("\n题目附件\n  无\n"));
+  }
+
+  #[test]
+  fn show_fits_a_narrow_terminal() {
+    let text = shown(
+      homework_fixture("2026-11-26T15:59:00Z"),
+      my_submission(),
+      Some(30),
+    );
+    for line in text.lines() {
+      assert!(line.width() <= 29, "{line} is {} columns", line.width());
+    }
+    assert!(text.lines().next().unwrap().ends_with('…'));
+    // The problem statement is kept whole when its lines fit.
+    assert!(text.contains("\n题目\n  第一题：说明 FAT 的结构。\n"));
+  }
+
+  #[test]
+  fn history_in_the_repl_is_a_table_newest_first() {
+    let history = json!({"list":[
+      {"id":1,"submitted_at":"2026-10-15T13:49:54Z","is_latest_version":false,"score":85,"uploads":[{"id":7,"name":"a.jpg","size":10}],"comment":"第一次"},
+      {"id":2,"submitted_at":"2026-11-26T09:37:55Z","is_latest_version":true,"can_retract":true,"score":null,"uploads":[],"comment":"","instructor_comment":"<p>很好</p>"}
+    ]});
+    let plain = submission_table(&history).render(Style::PLAIN, None);
+    let lines: Vec<&str> = plain.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert!(lines[0].starts_with("提交 ID  提交时间（北京时间）"));
+    assert!(lines[0].ends_with("说明    教师评语"));
+    assert!(lines[2].starts_with("2 ") && lines[2].contains("最新版本 · 可撤回"));
+    assert!(lines[2].contains("很好"));
+    assert!(lines[3].starts_with("1 ") && lines[3].contains("历史版本"));
+    assert!(lines[3].contains("85") && lines[3].contains("第一次"));
+    // Without a teacher comment the column is left out; the score column still lines up.
+    let quiet = json!({"list":[{"id":3,"submitted_at":"2026-11-01T00:00:00Z","score":null,"uploads":[],"comment":"x"}]});
+    let plain = submission_table(&quiet).render(Style::PLAIN, None);
+    let lines: Vec<&str> = plain.lines().collect();
+    assert!(lines[0].ends_with("附件数  说明") && lines[2].ends_with("0  x"));
+    // Numbers are right-aligned: the value ends where its header ends (the last occurrence,
+    // since the date holds digits too).
+    let end_of = |line: &str, needle: &str| {
+      line
+        .rfind(needle)
+        .map_or(usize::MAX, |i| line[..i].width() + needle.width())
+    };
+    assert_eq!(end_of(lines[2], "—"), end_of(lines[0], "得分"));
+    assert_eq!(end_of(lines[2], "0"), end_of(lines[0], "附件数"));
+    let empty = submission_table(&json!({})).render(Style::PLAIN, None);
+    assert_eq!(empty.lines().count(), 2);
+    // Color is added after the cut: the layout of a colored table is the same.
+    let colored = submission_table(&history).render(Style::COLOR, Some(60));
+    assert!(colored.contains("\x1b[1;36m2\x1b[0m") && colored.contains("\x1b[32m85\x1b[0m"));
+  }
+
+  #[test]
+  fn sizes_and_scores_are_read_from_numbers_or_strings() {
+    assert_eq!(human_bytes(0), "0 B");
+    assert_eq!(human_bytes(1536), "1.50 KB");
+    assert_eq!(human_bytes(3_194_630), "3.05 MB");
+    assert_eq!(score_text(&json!(null)), None);
+    assert_eq!(score_text(&json!("")), None);
+    assert_eq!(score_text(&json!(" 99 ")), Some("99".to_owned()));
+    assert_eq!(score_text(&json!(98.5)), Some("98.5".to_owned()));
+  }
+
   #[test]
   fn unfinished_homework_is_highlighted_by_urgency() {
     let now = utc("2026-11-26T08:00:00Z");
@@ -1220,8 +1704,22 @@ mod tests {
     // Without course columns the first column is the assignment ID.
     let single =
       assignment_table(&list, false, utc("2026-11-26T08:00:00Z")).render(Style::PLAIN, None);
-    assert!(single.lines().next().unwrap().starts_with("作业 ID"));
-    assert!(single.lines().nth(2).unwrap().starts_with("1 "));
+    // The first column is the operation code: the row number of the list.
+    assert!(
+      single
+        .lines()
+        .next()
+        .unwrap()
+        .starts_with("操作码  作业 ID")
+    );
+    assert!(single.lines().nth(2).unwrap().starts_with("     0  1 "));
+    assert!(single.lines().nth(4).unwrap().starts_with("     2  3 "));
+    let codes: Vec<_> = single
+      .lines()
+      .skip(2)
+      .map(|line| line.split_whitespace().next().unwrap())
+      .collect();
+    assert_eq!(codes, ["0", "1", "2"]);
   }
 
   #[test]
@@ -1310,7 +1808,9 @@ mod tests {
       dry_run: true,
       yes: true,
     };
-    assignments(&c, &cmd, true, View::PLAIN).await.unwrap();
+    assignments(&c, &cmd, &codes::Shared::default(), true, View::PLAIN)
+      .await
+      .unwrap();
     assert!(
       s.received_requests()
         .await
@@ -1334,7 +1834,11 @@ mod tests {
       dry_run: false,
       yes: true,
     };
-    assert!(assignments(&c, &cmd, true, View::PLAIN).await.is_err());
+    assert!(
+      assignments(&c, &cmd, &codes::Shared::default(), true, View::PLAIN)
+        .await
+        .is_err()
+    );
     assert!(s.received_requests().await.unwrap().is_empty());
   }
 }
