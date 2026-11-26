@@ -1,0 +1,116 @@
+# 接口与实现说明
+
+## 协议对照来源
+
+以下为协议研究时对照的公开版本；此外使用了当前 LMS 前端实际请求和只读响应验证。没有把个人响应、账号、Cookie 或签名 URL 作为测试 fixture 提交。
+
+- [XJTUToolBox `lms/lms.py`](https://github.com/yan-xiaoo/XJTUToolBox/blob/59b73cf9fc3db85d89389d6670b1e7b2e7e22fa9/lms/lms.py)
+- [XJTUToolBox `auth/new_login.py`](https://github.com/yan-xiaoo/XJTUToolBox/blob/59b73cf9fc3db85d89389d6670b1e7b2e7e22fa9/auth/new_login.py)
+- [Android `LmsApi.kt`](https://github.com/yeliqin666/xjtu-toolbox-android/blob/942f77d077ae3847d0952c017e2f1f1f087de0c6/shared/data/src/commonMain/kotlin/com/xjtu/toolbox/lms/LmsApi.kt)
+- [Android `XJTULogin.kt`](https://github.com/yeliqin666/xjtu-toolbox-android/blob/942f77d077ae3847d0952c017e2f1f1f087de0c6/shared/data/src/commonMain/kotlin/com/xjtu/toolbox/auth/XJTULogin.kt)
+- [AstralArtisan/xjtu-lms-downloader](https://github.com/AstralArtisan/xjtu-lms-downloader)：课件 URL 与两路录像下载协议的额外对照。
+- LMS 当前页面加载的 `uploadService`、`Upload` 和 `homework submit` 前端模块：**上传/正式提交载荷的主要依据**。前两个项目所查阅的 LMS 模块主要实现信息查询及下载，不能把它们当作上传/提交已验证的证据。
+
+## 登录
+
+1. 从 LMS `/login` 开始跟随 SSO 重定向，保留 Cookie。
+2. 只接受 `https://login.xjtu.edu.cn/cas/login` 作为密码表单落点。
+3. 解析 `form#fm1` 的隐藏字段，包括 `execution`、`_eventId`，不硬编码动态值。
+4. `GET /cas/jwt/publicKey`；CAS 的 PEM 主体可能是一整行 Base64，先解码 DER，再读取 RSA SPKI 公钥。
+5. RSA PKCS#1 v1.5 加密密码，Base64 后加 `__RSA__` 前缀。
+6. `POST /cas/mfa/detect`：`loginType=passwordLogin`、`username`、加密后的 `password`、`fpVisitorId`。
+7. `need=false` 时把 `mfaState` 合入密码表单，POST 到原 CAS URL，跟随回调。
+8. 最终必须回到 LMS，且 `/api/profile` 返回有效用户 ID 才保存会话。
+
+需要额外验证时停止，交由用户在浏览器完成，再导入 LMS Cookie。不实现 Android 项目的完整 MFA/Safety Verify/WebVPN 状态机，不自动复用跨应用 CAS Cookie。认证重定向限制在明确的官方主机集合，且不把 URL 参数中的令牌写入网络错误日志。
+
+## LMS 查询
+
+| 用途 | 方法和路径 | 关键结构 |
+|---|---|---|
+| 本人信息 | `GET /api/profile` | `id`, `name`, `user_no` |
+| 课程 | `GET /api/my-courses` | `courses[]`，学期为 `semester.id` |
+| 学期 | `GET /api/semesters` | `semesters[]`，`is_active=true` 表示当前学期 |
+| 课程活动 | `GET /api/courses/{id}/activities?sub_course_id=0` | `activities[]` |
+| 作业列表 | `GET /api/courses/{id}/homework-activities?page=N&page_size=50` | `homework_activities[]`, `pages`, `total` |
+| 活动详情 | `GET /api/activities/{id}` | `type`, `data`, `uploads` |
+| 个人最新提交 | `GET /api/course/activities/{id}/students/{uid}/submission` | 提交对象；不存在可为 404 |
+| 个人提交历史 | `GET /api/activities/{id}/students/{uid}/submission_list` | `list[]` |
+| 原文件下载地址 | `GET /api/uploads/{id}/url` | `url` |
+
+参考项目对 `/api/my-courses` 使用 POST；本实现使用经真实站点验证可用的 GET。本人信息直接读取经验证的 `/api/profile`，不依赖主页 JS 的全局变量解析。
+
+作业详情接口不保证返回 `deadline`，因此 CLI 会额外查询对应课程的作业列表并合并；优先展示 `deadline`，不存在时回退 `end_time`。`is_closed`、是否开始、是否允许提交等以服务器字段和最终提交响应为准，不擅自推断补交权限。
+
+分页严格检查缺失字段、重复页和数量不一致，避免把错误响应误报为“没有作业”。
+
+`assignments list` 未指定课程 ID 时，先获取 `my-courses`，默认仅保留 LMS 当前学期中已经开始且未结束的课程；`--all` 跳过学期和进行状态筛选。按课程 ID 去重，再以最多 4 个并发课程请求逐门翻页。结果按原课程顺序扁平化为数组，并加入 `course_id`/`course_name`。任何一门课失败都会使完整查询失败并带上课程信息，不静默漏掉课程。`--pending` 在单门或汇总后按 `submitted != true` 筛选。
+
+## 上传（改变服务器数据）
+
+前端 `updateServerData` 使用：
+
+```json
+{
+  "name": "answer.pdf",
+  "size": 1234,
+  "parent_type": null,
+  "parent_id": 0,
+  "is_scorm": false,
+  "is_wmpkg": false,
+  "source": "",
+  "is_marked_attachment": false,
+  "embed_material_type": ""
+}
+```
+
+1. `POST /api/uploads` 分配 `id` 和 `upload_url`。
+2. `storage_type=S3` 且 `transcoder=WRPC`：PUT 原始文件字节，设置正确的 Content-Type/Content-Length；然后 `POST /internal-api/upload/callback/{id}`，载荷 `{"file_key": id}`。
+3. 本地存储：对 `upload_url` PUT multipart，文件字段为 `file`。
+4. GET `/api/uploads/{id}` 核对 ID/状态；仍在上传则短暂轮询，不能把失败状态报成成功。
+
+其他专用存储（QINIU/CC）会明确拒绝。由于存储类型在分配 ID 后才能知道，失败可能留下资源库条目；错误会包含该 ID，不自动删除。
+
+## 正式提交（改变服务器数据）
+
+`POST /api/course/activities/{activity_id}/submissions`：
+
+```json
+{
+  "comment": "<p>我的作业</p>",
+  "uploads": [111, 222],
+  "slides": [],
+  "is_draft": false,
+  "mode": "normal",
+  "other_resources": [],
+  "uploads_in_rich_text": []
+}
+```
+
+与前端普通新版本提交保持一致。不走草稿 `PUT`，不模拟在线测验，不附带伪造的学习行为统计。CLI 不解析/上传 HTML 中的内嵌图片，`uploads_in_rich_text` 固定为空；图片请作为附件上传。
+
+上传前验证所有本地文件，正式写入前默认输入作业 ID 二次确认；`--dry-run` 在任何上传/提交前返回。必须取得 `submission.id` 回执才能显示提交成功。所有写请求不自动重试。
+
+## 录像：LMS → RMS v5
+
+1. 筛选课程活动 `type=lesson`（`lecture_live` 是直播，不是回放活动）。
+2. `GET /api/lessons/{lesson_id}/player-url?from_page=course`。
+3. 从返回的 RMS 播放 URL 中提取 `lesson-activity/{code}/detail` 和 `token`。
+4. `GET https://rms-v5.xjtu.edu.cn/api/v1/auth/embed-token?token=...`，取得 `data` 中的 JWT。
+5. 带 `Authorization: Bearer ...` GET `/api/embed/lesson-activities/captures/{code}?lesson_activity_id={lesson_id}`。
+6. 兼容顶层或 `data` 中的 `lesson_videos[]` / `videos[]`，使用 `download_url`；不把 JWT 发送到对象存储。
+7. `INSTRUCTOR` 为老师/教室画面，`ENCODER` 为电脑/PPT 画面。保留 `mute`、`is_best_audio` 供用户判断音轨。
+
+下载地址按需获取，不持久缓存临时令牌。RMS 业务错误或没有视频时明确报错，不当成下载成功。
+
+## 下载与测试设计
+
+下载 GET 使用流式读取和 read-idle timeout，无大文件总时长限制。同目录临时文件完成后才原子替换；默认 `persist_noclobber` 防止覆盖竞态。拒绝 HTML 登录页、冒充文件的 JSON 响应、空文件和长度不一致。
+
+自动化测试仅使用人工构造的响应和本机 `wiremock`/TCP 服务，不依赖账号或校园网络。真实站点只读联调与 64 KiB MP4 探测属于开发期手动验证，不会被 `cargo test` 自动执行。真实上传和正式提交未执行，不能声称已端到端验证。
+
+## REPL
+
+REPL 仅把短命令转换为现有 CLI 参数，再走同一套认证、查询、下载和确认逻辑；没有额外的上传/提交捷径。`hw` 等价于 `assignments list`，`send` 等价于 `assignments submit`。`shell-words` 只负责引号/参数切分，不执行 shell；`rustyline` 只启用内存历史，不加载或写入历史文件。
+
+每条命令从选定会话文件读取会话，结束后沿用原有 Cookie 刷新保存逻辑。登录、退出登录后，下条命令即可使用最新状态。命令出错返回提示符；管道模式在处理完后以非零退出码报告期间发生过的错误。自动化测试还启动真实 CLI 子进程验证短命令帮助、EOF、失败后继续、退出停止后续输入以及拒绝 stdin 密码登录。

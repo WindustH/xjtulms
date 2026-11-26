@@ -1,0 +1,6 @@
+/target/
+/downloads/
+/session*.json
+/cookies*
+/.env*
+*.part

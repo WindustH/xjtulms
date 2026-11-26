@@ -1,0 +1,412 @@
+//! Small interactive frontend: aliases become ordinary CLI commands.
+//! No shell execution, no implicit submission, no on-disk command history.
+use crate::{Cli, Command, run_with_cancel};
+use anyhow::{Context, Result, bail, ensure};
+use clap::Parser;
+use rustyline::{DefaultEditor, error::ReadlineError};
+use std::io::{self, IsTerminal};
+
+const HELP: &str = r#"短命令（尖括号内容请替换为真实 ID）：
+  c [--search 关键词] [--all]     本学期进行中的课程；--all 包含历史课程
+  hw [课程ID | --all] [--pending] 默认本学期进行中课程的作业；--all 含历史课程
+  show <作业ID>                  题目、提交、评分和评语
+  his <作业ID>                   提交历史
+  send <作业ID> -f <文件>         提交作业；仍需二次确认
+       [--comment 说明] [--dry-run]  可先预览，不上传、不提交
+  up <文件>                      只上传文件，不提交作业
+  m <课程ID>                     课件列表
+  md <课程ID> --id <文件ID>       下载课件；--all 下载整门课
+  v <课程ID>                     录像列表
+  vs <录像ID>                    查看可用机位
+  vd <录像ID> [--track all]       下载录像；默认电脑/PPT 画面
+  me                             登录状态
+  login [-u 学号] / logout       登录 / 删除本机会话
+  h / help / ?                   查看本帮助；h hw 查看某条命令选项
+  q / quit / exit                退出（也可 Ctrl-D）
+
+可以使用 ↑/↓ 翻阅本次会话的历史命令；不会保存到磁盘。
+路径或说明含空格时加引号，例如：send 123 -f "实验 报告.pdf" --dry-run
+支持 --json 和原有完整命令；这里不是系统 shell，不展开 ~、$变量、管道或重定向。"#;
+
+#[derive(Debug)]
+struct Alias {
+  short: &'static str,
+  command: &'static [&'static str],
+}
+
+const ALIASES: &[Alias] = &[
+  Alias {
+    short: "c",
+    command: &["courses"],
+  },
+  Alias {
+    short: "hw",
+    command: &["assignments", "list"],
+  },
+  Alias {
+    short: "show",
+    command: &["assignments", "show"],
+  },
+  Alias {
+    short: "his",
+    command: &["assignments", "history"],
+  },
+  Alias {
+    short: "send",
+    command: &["assignments", "submit"],
+  },
+  Alias {
+    short: "up",
+    command: &["upload"],
+  },
+  Alias {
+    short: "m",
+    command: &["materials", "list"],
+  },
+  Alias {
+    short: "md",
+    command: &["materials", "download"],
+  },
+  Alias {
+    short: "v",
+    command: &["recordings", "list"],
+  },
+  Alias {
+    short: "vs",
+    command: &["recordings", "sources"],
+  },
+  Alias {
+    short: "vd",
+    command: &["recordings", "download"],
+  },
+  Alias {
+    short: "me",
+    command: &["status"],
+  },
+];
+
+enum Input {
+  Empty,
+  Help,
+  Exit,
+  Message(String),
+  Command(Box<Cli>),
+}
+
+fn parse_line(line: &str, parent: &Cli) -> Result<Input> {
+  let mut words =
+    shell_words::split(line).context("引号未闭合，请把带空格的路径/说明放在成对引号中")?;
+  if words.first().is_some_and(|s| s == "xjtulms") {
+    words.remove(0);
+  }
+  let Some(first) = words.first() else {
+    return Ok(Input::Empty);
+  };
+  if matches!(first.as_str(), "q" | "quit" | "exit" | ":q") {
+    ensure!(words.len() == 1, "退出命令不接受参数");
+    return Ok(Input::Exit);
+  }
+  if matches!(first.as_str(), "h" | "help" | "?") {
+    if words.len() == 1 {
+      return Ok(Input::Help);
+    }
+    words.remove(0);
+    words.push("--help".into());
+  }
+  // Allow both `hw --json` and `--json hw`, including a per-command session file.
+  let mut i = 0;
+  while let Some(word) = words.get(i) {
+    match word.as_str() {
+      "--json" => i += 1,
+      "--session-file" => i += 2,
+      _ if word.starts_with("--session-file=") => i += 1,
+      _ => break,
+    }
+  }
+  if let Some(alias) = words
+    .get(i)
+    .and_then(|s| ALIASES.iter().find(|a| a.short == s))
+  {
+    words.splice(i..=i, alias.command.iter().map(|s| s.to_string()));
+  }
+  let explicit_session = words
+    .iter()
+    .any(|s| s == "--session-file" || s.starts_with("--session-file="));
+  let mut cli = match Cli::try_parse_from(std::iter::once("xjtulms".to_owned()).chain(words)) {
+    Ok(cli) => cli,
+    Err(error) if !error.use_stderr() => return Ok(Input::Message(error.to_string())),
+    Err(error) => return Err(error.into()),
+  };
+  ensure!(
+    !matches!(cli.command, Command::Repl),
+    "已经在 REPL 中；输入 h 查看帮助，q 退出"
+  );
+  ensure!(
+    !matches!(
+      cli.command,
+      Command::Login {
+        password_stdin: true,
+        ..
+      }
+    ),
+    "REPL 中请用 login 隐藏输入密码，或导入 Cookie；--password-stdin 会吞掉后续命令，已拒绝"
+  );
+  if !explicit_session {
+    cli.session_file = parent.session_file.clone();
+  }
+  cli.json |= parent.json;
+  Ok(Input::Command(Box::new(cli)))
+}
+
+pub async fn run(parent: Cli) -> Result<()> {
+  let interactive = io::stdin().is_terminal();
+  // Without the file-history feature, rustyline uses only MemHistory.
+  let mut editor = if interactive {
+    let config = rustyline::Config::builder()
+      .behavior(rustyline::Behavior::PreferTerm)
+      .max_history_size(100)?
+      .history_ignore_space(true)
+      .build();
+    Some(DefaultEditor::with_config(config)?)
+  } else {
+    None
+  };
+  if interactive {
+    eprintln!("xjtulms REPL · c 查课程 · hw 查本学期作业 · h 帮助 · q 退出");
+  }
+  let mut had_errors = false;
+  loop {
+    let line = if let Some(editor) = editor.as_mut() {
+      match editor.readline("lms> ") {
+        Ok(line) => line,
+        Err(ReadlineError::Interrupted) => continue,
+        Err(ReadlineError::Eof) => break,
+        Err(error) => return Err(error.into()),
+      }
+    } else {
+      let mut line = String::new();
+      if io::stdin().read_line(&mut line)? == 0 {
+        break;
+      }
+      line
+    };
+    match parse_line(&line, &parent) {
+      Ok(Input::Empty) => {}
+      Ok(Input::Help) => eprintln!("{HELP}"),
+      Ok(Input::Exit) => break,
+      Ok(Input::Message(message)) => eprint!("{message}"),
+      Ok(Input::Command(cli)) => {
+        if !matches!(cli.command, Command::Login { .. }) {
+          if let Some(editor) = editor.as_mut() {
+            editor.add_history_entry(line.as_str())?;
+          }
+        }
+        if let Err(error) = run_with_cancel(*cli).await {
+          eprintln!("错误：{error:#}");
+          had_errors = true;
+        }
+      }
+      Err(error) => {
+        eprintln!("错误：{error:#}");
+        had_errors = true;
+      }
+    }
+  }
+  // Interactive errors do not kill the REPL. For a piped script, still report failure.
+  if !interactive && had_errors {
+    bail!("REPL 中有命令失败（已继续处理后续命令）");
+  }
+  Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::{AssignmentCommand, MaterialCommand, RecordingCommand};
+  use std::path::PathBuf;
+
+  fn parent() -> Cli {
+    Cli {
+      json: false,
+      session_file: Some(PathBuf::from("parent-session.json")),
+      command: Command::Repl,
+    }
+  }
+  fn command(line: &str) -> Cli {
+    match parse_line(line, &parent()).unwrap() {
+      Input::Command(cli) => *cli,
+      _ => panic!("expected executable command"),
+    }
+  }
+
+  #[test]
+  fn short_commands_cover_every_operation() {
+    assert!(matches!(command("c").command, Command::Courses { .. }));
+    assert!(matches!(
+      command("hw").command,
+      Command::Assignments {
+        command: AssignmentCommand::List {
+          course_id: None,
+          pending: false,
+          all: false
+        }
+      }
+    ));
+    assert!(matches!(
+      command("hw 123 --pending").command,
+      Command::Assignments {
+        command: AssignmentCommand::List {
+          course_id: Some(123),
+          pending: true,
+          all: false
+        }
+      }
+    ));
+    assert!(matches!(
+      command("show 45").command,
+      Command::Assignments {
+        command: AssignmentCommand::Show { activity_id: 45 }
+      }
+    ));
+    assert!(matches!(
+      command("his 45").command,
+      Command::Assignments {
+        command: AssignmentCommand::History { activity_id: 45 }
+      }
+    ));
+    assert!(matches!(
+      command("up answer.pdf").command,
+      Command::Upload { .. }
+    ));
+    assert!(matches!(
+      command("m 7").command,
+      Command::Materials {
+        command: MaterialCommand::List { course_id: 7 }
+      }
+    ));
+    assert!(matches!(
+      command("md 7 --all").command,
+      Command::Materials {
+        command: MaterialCommand::Download { all: true, .. }
+      }
+    ));
+    assert!(matches!(
+      command("v 7").command,
+      Command::Recordings {
+        command: RecordingCommand::List { course_id: 7 }
+      }
+    ));
+    assert!(matches!(
+      command("vs 8").command,
+      Command::Recordings {
+        command: RecordingCommand::Sources { lesson_id: 8 }
+      }
+    ));
+    assert!(matches!(
+      command("vd 8").command,
+      Command::Recordings {
+        command: RecordingCommand::Download { lesson_id: 8, .. }
+      }
+    ));
+    assert!(matches!(command("me").command, Command::Status));
+  }
+
+  #[test]
+  fn quoted_paths_and_comments_still_require_confirmation() {
+    let cli = command(r#"send 123 -f "实验 报告.pdf" --comment '文字 说明' --dry-run"#);
+    match cli.command {
+      Command::Assignments {
+        command:
+          AssignmentCommand::Submit {
+            activity_id,
+            files,
+            comment,
+            dry_run,
+            yes,
+            ..
+          },
+      } => {
+        assert_eq!(activity_id, 123);
+        assert_eq!(files, vec![PathBuf::from("实验 报告.pdf")]);
+        assert_eq!(comment.as_deref(), Some("文字 说明"));
+        assert!(dry_run);
+        assert!(!yes);
+      }
+      _ => panic!("wrong command"),
+    }
+    assert!(matches!(
+      command("send 123 --comment answer").command,
+      Command::Assignments {
+        command: AssignmentCommand::Submit { yes: false, .. }
+      }
+    ));
+    assert!(matches!(
+      command("send 123 --comment answer --yes").command,
+      Command::Assignments {
+        command: AssignmentCommand::Submit { yes: true, .. }
+      }
+    ));
+  }
+
+  #[test]
+  fn full_commands_and_global_options_remain_available() {
+    assert!(command("--json hw").json);
+    assert!(command("hw --json").json);
+    assert!(matches!(
+      command("xjtulms assignments list").command,
+      Command::Assignments { .. }
+    ));
+    assert_eq!(command("me").session_file, parent().session_file);
+    assert_eq!(
+      command("--session-file other.json me").session_file,
+      Some(PathBuf::from("other.json"))
+    );
+    assert_eq!(
+      command("me --session-file=other.json").session_file,
+      Some(PathBuf::from("other.json"))
+    );
+    let mut p = parent();
+    p.json = true;
+    let Input::Command(cli) = parse_line("hw", &p).unwrap() else {
+      panic!()
+    };
+    assert!(cli.json);
+  }
+
+  #[test]
+  fn help_exit_empty_and_errors_do_not_execute_commands() {
+    for line in ["", "  ", "# comment"] {
+      assert!(matches!(parse_line(line, &parent()).unwrap(), Input::Empty));
+    }
+    for line in ["h", "help", "?"] {
+      assert!(matches!(parse_line(line, &parent()).unwrap(), Input::Help));
+    }
+    for line in ["q", "quit", "exit", ":q"] {
+      assert!(matches!(parse_line(line, &parent()).unwrap(), Input::Exit));
+    }
+    for line in ["h hw", "hw --help", "help send", "--version"] {
+      assert!(matches!(
+        parse_line(line, &parent()).unwrap(),
+        Input::Message(_)
+      ));
+    }
+    for line in [
+      "repl",
+      "login --password-stdin",
+      "up 'bad quote",
+      "bad-command",
+      "q extra",
+    ] {
+      assert!(parse_line(line, &parent()).is_err());
+    }
+  }
+
+  #[test]
+  fn shell_expressions_are_literal_not_executed() {
+    let cli = command("up '$(echo secret)'");
+    let Command::Upload { file } = cli.command else {
+      panic!()
+    };
+    assert_eq!(file, PathBuf::from("$(echo secret)"));
+  }
+}
