@@ -3,12 +3,21 @@
 use crate::{Cli, Command, run_with_cancel};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
-use rustyline::{DefaultEditor, error::ReadlineError};
-use std::io::{self, IsTerminal};
+use rustyline::{
+  Editor, completion::Completer, error::ReadlineError, highlight::Highlighter, hint::Hinter,
+  history::DefaultHistory, validate::Validator,
+};
+use std::{
+  borrow::Cow,
+  io::{self, IsTerminal},
+};
+use xjtulms::style::{self, Style};
 
 const HELP: &str = r#"短命令（尖括号内容请替换为真实 ID）：
   c [--search 关键词] [--all]     本学期进行中的课程；--all 包含历史课程
-  hw [课程ID | --all] [--pending] 默认本学期进行中课程的作业；--all 含历史课程
+  hw [课程ID | --all] [--include-submitted]
+                                 只看未完成（未提交）的作业；--include-submitted 含已提交；
+                                 --all 含历史课程
   show <作业ID>                  题目、提交、评分和评语
   his <作业ID>                   提交历史
   send <作业ID> -f <文件>         提交作业；仍需二次确认
@@ -155,11 +164,58 @@ fn parse_line(line: &str, parent: &Cli) -> Result<Input> {
     cli.session_file = parent.session_file.clone();
   }
   cli.json |= parent.json;
+  cli.pretty |= parent.pretty;
   Ok(Input::Command(Box::new(cli)))
 }
 
-pub async fn run(parent: Cli) -> Result<()> {
+/// Colors the prompt only. rustyline measures the plain prompt, so line editing stays aligned.
+struct PromptStyle(Style);
+
+impl Highlighter for PromptStyle {
+  fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
+    &'s self,
+    prompt: &'p str,
+    _default: bool,
+  ) -> Cow<'b, str> {
+    let (name, rest) = prompt.split_once('>').unwrap_or((prompt, ""));
+    Cow::Owned(format!(
+      "{}{}",
+      self.0.bold_cyan(name),
+      self.0.dim(&format!(">{rest}"))
+    ))
+  }
+}
+
+impl rustyline::Helper for PromptStyle {}
+impl Completer for PromptStyle {
+  type Candidate = String;
+}
+impl Hinter for PromptStyle {
+  type Hint = String;
+}
+impl Validator for PromptStyle {}
+
+/// Bold the command part of each help line; descriptions stay plain.
+fn highlight_help(help: &str, style: Style) -> String {
+  help
+    .lines()
+    .map(|line| {
+      // Command lines start with two spaces; a longer indent continues the line above.
+      let Some(spec) = line.strip_prefix("  ").filter(|s| !s.starts_with(' ')) else {
+        return line.to_owned();
+      };
+      let end = spec.find("  ").unwrap_or(spec.len());
+      format!("  {}{}", style.bold(&spec[..end]), &spec[end..])
+    })
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+pub async fn run(mut parent: Cli) -> Result<()> {
   let interactive = io::stdin().is_terminal();
+  // Aligned and highlighted output is for a terminal (or CLICOLOR_FORCE); a pipe stays plain.
+  parent.pretty = style::aligned();
+  let style = Style::interactive();
   // Without the file-history feature, rustyline uses only MemHistory.
   let mut editor = if interactive {
     let config = rustyline::Config::builder()
@@ -167,12 +223,21 @@ pub async fn run(parent: Cli) -> Result<()> {
       .max_history_size(100)?
       .history_ignore_space(true)
       .build();
-    Some(DefaultEditor::with_config(config)?)
+    let mut editor = Editor::<PromptStyle, DefaultHistory>::with_config(config)?;
+    editor.set_helper(Some(PromptStyle(style)));
+    Some(editor)
   } else {
     None
   };
   if interactive {
-    eprintln!("xjtulms REPL · c 查课程 · hw 查本学期作业 · h 帮助 · q 退出");
+    eprintln!(
+      "{} · {} 查课程 · {} 查未完成作业 · {} 帮助 · {} 退出",
+      style.bold("xjtulms REPL"),
+      style.bold("c"),
+      style.bold("hw"),
+      style.bold("h"),
+      style.bold("q")
+    );
   }
   let mut had_errors = false;
   loop {
@@ -192,7 +257,7 @@ pub async fn run(parent: Cli) -> Result<()> {
     };
     match parse_line(&line, &parent) {
       Ok(Input::Empty) => {}
-      Ok(Input::Help) => eprintln!("{HELP}"),
+      Ok(Input::Help) => eprintln!("{}", highlight_help(HELP, style)),
       Ok(Input::Exit) => break,
       Ok(Input::Message(message)) => eprint!("{message}"),
       Ok(Input::Command(cli)) => {
@@ -202,12 +267,12 @@ pub async fn run(parent: Cli) -> Result<()> {
           }
         }
         if let Err(error) = run_with_cancel(*cli).await {
-          eprintln!("错误：{error:#}");
+          eprintln!("{}：{error:#}", style.bold_red("错误"));
           had_errors = true;
         }
       }
       Err(error) => {
-        eprintln!("错误：{error:#}");
+        eprintln!("{}：{error:#}", style.bold_red("错误"));
         had_errors = true;
       }
     }
@@ -229,6 +294,7 @@ mod tests {
     Cli {
       json: false,
       session_file: Some(PathBuf::from("parent-session.json")),
+      pretty: false,
       command: Command::Repl,
     }
   }
@@ -248,7 +314,19 @@ mod tests {
         command: AssignmentCommand::List {
           course_id: None,
           pending: false,
-          all: false
+          all: false,
+          include_submitted: false
+        }
+      }
+    ));
+    assert!(matches!(
+      command("hw --include-submitted").command,
+      Command::Assignments {
+        command: AssignmentCommand::List {
+          course_id: None,
+          pending: false,
+          all: false,
+          include_submitted: true
         }
       }
     ));
@@ -258,7 +336,8 @@ mod tests {
         command: AssignmentCommand::List {
           course_id: Some(123),
           pending: true,
-          all: false
+          all: false,
+          include_submitted: false
         }
       }
     ));
@@ -371,6 +450,11 @@ mod tests {
       panic!()
     };
     assert!(cli.json);
+    p.pretty = true;
+    let Input::Command(cli) = parse_line("me", &p).unwrap() else {
+      panic!()
+    };
+    assert!(cli.pretty);
   }
 
   #[test]
@@ -399,6 +483,22 @@ mod tests {
     ] {
       assert!(parse_line(line, &parent()).is_err());
     }
+  }
+
+  #[test]
+  fn highlighting_only_adds_escapes_and_keeps_the_text() {
+    let colored = highlight_help(HELP, Style::COLOR);
+    assert!(colored.contains("\x1b[1mhw [课程ID | --all] [--include-submitted]\x1b[0m\n"));
+    assert!(colored.contains("  \x1b[1mme\x1b[0m                             登录状态"));
+    // Continuation lines and prose are left alone.
+    assert!(colored.contains("\n       [--comment 说明] [--dry-run]  可先预览，不上传、不提交"));
+    assert_eq!(highlight_help(HELP, Style::PLAIN), HELP);
+    let prompt = PromptStyle(Style::COLOR).highlight_prompt("lms> ", true);
+    assert_eq!(prompt, "\x1b[1;36mlms\x1b[0m\x1b[2m> \x1b[0m");
+    assert_eq!(
+      PromptStyle(Style::PLAIN).highlight_prompt("lms> ", true),
+      "lms> "
+    );
   }
 
   #[test]

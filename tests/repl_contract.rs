@@ -5,11 +5,16 @@ use std::{
 };
 
 fn repl(input: &str) -> std::process::Output {
+  repl_env(input, &[])
+}
+
+fn repl_env(input: &str, env: &[(&str, &str)]) -> std::process::Output {
   let d = tempfile::tempdir().unwrap();
   let mut child = Command::new(env!("CARGO_BIN_EXE_xjtulms"))
     .arg("--session-file")
     .arg(d.path().join("nonexistent.json"))
     .arg("repl")
+    .envs(env.iter().copied())
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -53,4 +58,28 @@ fn stdin_password_login_cannot_swallow_following_repl_commands() {
   assert!(!out.status.success());
   assert!(errors.contains("已拒绝"));
   assert!(errors.contains("短命令"));
+}
+
+#[test]
+fn highlighting_is_off_in_a_pipe_unless_color_is_forced() {
+  let plain = repl("h\nbad-command\n");
+  let text = String::from_utf8_lossy(&plain.stderr);
+  assert!(!text.contains('\x1b'), "a pipe must stay plain for scripts");
+
+  let forced = repl_env("h\nbad-command\n", &[("CLICOLOR_FORCE", "1")]);
+  let text = String::from_utf8_lossy(&forced.stderr);
+  assert!(text.contains("\x1b[1mhw [课程ID | --all] [--include-submitted]\x1b[0m\n"));
+  assert!(text.contains("\x1b[1;31m错误\x1b[0m："));
+  // Same words as before, and the failed command is still reported.
+  assert!(text.contains("bad-command"));
+  assert!(!forced.status.success());
+
+  let muted = repl_env(
+    "h\nbad-command\n",
+    &[("CLICOLOR_FORCE", "1"), ("NO_COLOR", "1")],
+  );
+  assert!(
+    !String::from_utf8_lossy(&muted.stderr).contains('\x1b'),
+    "NO_COLOR wins over forced color"
+  );
 }

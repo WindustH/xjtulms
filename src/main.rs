@@ -14,7 +14,9 @@ use xjtulms::{
   download::{download, safe_filename},
   model::{self, terminal_text, text},
   session::{self, Session},
+  style::Style,
   submission::{Submission, check_assignment},
+  table::{Cell, Column, Emphasis, Table},
 };
 use zeroize::Zeroizing;
 
@@ -31,6 +33,9 @@ struct Cli {
   /// 会话文件路径（包含登录凭据，请妥善保护）
   #[arg(long, global = true, env = "XJTULMS_SESSION_FILE")]
   session_file: Option<PathBuf>,
+  /// 交互模式（由 REPL 设置）：对齐表格并高亮
+  #[arg(skip)]
+  pretty: bool,
   #[command(subcommand)]
   command: Command,
 }
@@ -84,15 +89,19 @@ enum Command {
 
 #[derive(Subcommand)]
 enum AssignmentCommand {
-  /// 列出本学期进行中课程的作业；传课程 ID 时只查这一门（自动翻页）
+  /// 列出本学期进行中课程未完成（未提交）的作业；传课程 ID 时只查这一门（自动翻页）
   List {
     /// 不指定则查询本学期进行中的课程；显式 ID 不受学期限制
     course_id: Option<u64>,
     /// 汇总所有学期、所有课程的作业
     #[arg(long, conflicts_with = "course_id")]
     all: bool,
-    #[arg(long)]
+    /// 只显示未完成（未提交）的作业；已是默认，保留给旧脚本
+    #[arg(long, overrides_with = "include_submitted")]
     pending: bool,
+    /// 同时列出已提交的作业
+    #[arg(long)]
+    include_submitted: bool,
   },
   /// 查看题目、截止时间、附件及我的最新提交/评分
   Show { activity_id: u64 },
@@ -210,13 +219,14 @@ fn line_prompt(message: &str) -> Result<String> {
   let line = editor.readline(message).context("输入已取消")?;
   Ok(line.trim().to_owned())
 }
-fn show_profile(profile: &Value, as_json: bool) -> Result<()> {
+fn show_profile(profile: &Value, as_json: bool, view: View) -> Result<()> {
   let safe = json!({"id":profile["id"],"name":profile["name"],"user_no":profile["user_no"]});
   if as_json {
     json_output(&safe)
   } else {
     println!(
-      "已登录：{}（{}），用户 ID {}",
+      "{}：{}（{}），用户 ID {}",
+      view.style.green("已登录"),
       terminal_text(&text(profile, "name")),
       text(profile, "user_no"),
       text(profile, "id")
@@ -270,7 +280,7 @@ async fn run(cli: Cli) -> Result<()> {
       let profile = client.profile().await?;
       client.user_id = profile["id"].as_u64().context("用户 ID 缺失")?;
       client.snapshot()?.save(&session_path)?;
-      show_profile(&profile, cli.json)?;
+      show_profile(&profile, cli.json, View::new(cli.pretty))?;
       if !cli.json {
         eprintln!("会话已保存：{}（不保存密码）", session_path.display());
       }
@@ -294,7 +304,7 @@ async fn run(cli: Cli) -> Result<()> {
   }
   let saved = Session::load(&session_path)?;
   let client = LmsClient::new(Some(&saved))?;
-  let result = execute(&client, &cli.command, cli.json).await;
+  let result = execute(&client, &cli.command, cli.json, View::new(cli.pretty)).await;
   // Preserve rotated LMS cookies even after a read or a partially failed operation.
   if let Ok(current) = client.snapshot() {
     if let Err(e) = current.save(&session_path) {
@@ -304,9 +314,46 @@ async fn run(cli: Cli) -> Result<()> {
   result
 }
 
-async fn execute(client: &LmsClient, command: &Command, as_json: bool) -> Result<()> {
+/// How human-readable output is rendered.
+#[derive(Clone, Copy)]
+struct View {
+  /// Aligned tables for the interactive REPL; one-shot commands keep tab-separated lines.
+  aligned: bool,
+  style: Style,
+}
+
+impl View {
+  /// Plain output: no alignment changes, no escape sequences.
+  const PLAIN: Self = Self {
+    aligned: false,
+    style: Style::PLAIN,
+  };
+
+  /// `pretty` is set by the REPL; color is then decided by the terminal and the environment.
+  fn new(pretty: bool) -> Self {
+    if pretty {
+      Self {
+        aligned: true,
+        style: Style::interactive(),
+      }
+    } else {
+      Self::PLAIN
+    }
+  }
+}
+
+/// Print a table, or a dim note when there is nothing to list.
+fn print_table(table: &Table, view: View, empty: &str) {
+  if table.is_empty() {
+    println!("{}", view.style.dim(empty));
+  } else {
+    print!("{}", table.render(view.style));
+  }
+}
+
+async fn execute(client: &LmsClient, command: &Command, as_json: bool, view: View) -> Result<()> {
   match command {
-    Command::Status => show_profile(&client.profile().await?, as_json)?,
+    Command::Status => show_profile(&client.profile().await?, as_json, view)?,
     Command::Courses { search, all } => {
       let mut courses = client.selected_courses(*all).await?;
       if let Some(query) = search {
@@ -318,6 +365,8 @@ async fn execute(client: &LmsClient, command: &Command, as_json: bool) -> Result
       }
       if as_json {
         json_output(&courses)?;
+      } else if view.aligned {
+        print_table(&course_table(&courses), view, "没有符合条件的课程。");
       } else {
         println!("课程 ID\t课程名称\t所属学期");
         for c in courses {
@@ -336,46 +385,163 @@ async fn execute(client: &LmsClient, command: &Command, as_json: bool) -> Result
         json_output(&result)?;
       } else {
         println!(
-          "上传成功：ID {}  {}（未提交作业）",
+          "{}：ID {}  {}（未提交作业）",
+          view.style.green("上传成功"),
           text(&result, "id"),
           terminal_text(&text(&result, "name"))
         );
       }
     }
-    Command::Assignments { command } => assignments(client, command, as_json).await?,
-    Command::Materials { command } => materials(client, command, as_json).await?,
-    Command::Recordings { command } => recordings(client, command, as_json).await?,
+    Command::Assignments { command } => assignments(client, command, as_json, view).await?,
+    Command::Materials { command } => materials(client, command, as_json, view).await?,
+    Command::Recordings { command } => recordings(client, command, as_json, view).await?,
     Command::Login { .. } | Command::Logout | Command::Repl => unreachable!(),
   }
   Ok(())
 }
 
+fn course_table(courses: &[Value]) -> Table {
+  let mut table = Table::new(&[
+    Column::left("课程 ID"),
+    Column::left("课程名称"),
+    Column::left("所属学期"),
+  ]);
+  for c in courses {
+    table.push(vec![
+      Cell::new(text(c, "id")),
+      Cell::new(terminal_text(&text(c, "name"))),
+      Cell::new(terminal_text(&model::semester_label(c))),
+    ]);
+  }
+  table
+}
+
+/// Returns the kept assignments and how many submitted ones the default filter hid.
 async fn assignment_list(
   client: &LmsClient,
   course_id: Option<u64>,
-  pending: bool,
+  pending_only: bool,
   all: bool,
-) -> Result<Vec<Value>> {
+) -> Result<(Vec<Value>, usize)> {
   let mut list = match course_id {
     Some(id) => client.assignments(id).await?,
     None => client.scoped_assignments(all).await?,
   };
-  if pending {
+  let total = list.len();
+  if pending_only {
     list.retain(|a| a["submitted"] != true);
   }
-  Ok(list)
+  let hidden = total - list.len();
+  Ok((list, hidden))
 }
 
-async fn assignments(client: &LmsClient, command: &AssignmentCommand, as_json: bool) -> Result<()> {
+/// Unfinished homework is highlighted by urgency: overdue in red, due within three days
+/// in yellow. Submitted homework is green; a pending homework with time left stays plain.
+fn assignment_status(a: &Value, now: chrono::DateTime<chrono::Utc>) -> (&'static str, Emphasis) {
+  if a["submitted"] == true {
+    return ("已提交", Emphasis::Green);
+  }
+  let due = model::deadline(a)
+    .as_str()
+    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+    .map(|due| due.with_timezone(&chrono::Utc));
+  let emphasis = match due {
+    Some(due) if due < now => Emphasis::Red,
+    Some(due) if due - now <= chrono::Duration::hours(72) => Emphasis::Yellow,
+    _ => Emphasis::Plain,
+  };
+  ("未提交", emphasis)
+}
+
+/// The due date follows the status highlight, but a submitted homework's date stays plain.
+fn deadline_emphasis(emphasis: Emphasis) -> Emphasis {
+  match emphasis {
+    Emphasis::Green => Emphasis::Plain,
+    other => other,
+  }
+}
+
+const ASSIGNMENT_COLUMNS: &[Column] = &[
+  Column::left("作业 ID"),
+  Column::left("提交状态"),
+  Column::left("截止时间（北京时间）"),
+  Column::left("标题"),
+];
+
+fn assignment_table(list: &[Value], by_course: bool, now: chrono::DateTime<chrono::Utc>) -> Table {
+  let mut columns = Vec::new();
+  if by_course {
+    columns.extend([Column::left("课程 ID"), Column::left("课程名称")]);
+  }
+  columns.extend_from_slice(ASSIGNMENT_COLUMNS);
+  let mut table = Table::new(&columns);
+  let mut course = None;
+  for a in list {
+    let mut row = Vec::new();
+    if by_course {
+      // The list is grouped by course: show the course only when it changes.
+      let id = text(a, "course_id");
+      if course.as_ref().is_none_or(|seen| *seen != id) {
+        course = Some(id.clone());
+        row.extend([
+          Cell::new(id),
+          Cell::new(terminal_text(&text(a, "course_name"))),
+        ]);
+      } else {
+        row.extend([Cell::new(""), Cell::new("")]);
+      }
+    }
+    let (status, emphasis) = assignment_status(a, now);
+    row.extend([
+      Cell::new(text(a, "id")),
+      Cell::emphasized(status, emphasis),
+      Cell::emphasized(
+        model::beijing_time(model::deadline(a)),
+        deadline_emphasis(emphasis),
+      ),
+      Cell::new(terminal_text(&text(a, "title"))),
+    ]);
+    table.push(row);
+  }
+  table
+}
+
+async fn assignments(
+  client: &LmsClient,
+  command: &AssignmentCommand,
+  as_json: bool,
+  view: View,
+) -> Result<()> {
   match command {
     AssignmentCommand::List {
       course_id,
       pending,
       all,
+      include_submitted,
     } => {
-      let list = assignment_list(client, *course_id, *pending, *all).await?;
+      // Unfinished (unsubmitted) homework is the default; `--pending` is kept for older scripts.
+      let pending_only = !*include_submitted || *pending;
+      let (list, hidden) = assignment_list(client, *course_id, pending_only, *all).await?;
       if as_json {
         json_output(&list)?;
+      } else if view.aligned {
+        print_table(
+          &assignment_table(&list, course_id.is_none(), chrono::Utc::now()),
+          view,
+          if pending_only {
+            "没有未完成的作业。"
+          } else {
+            "没有作业。"
+          },
+        );
+        if hidden > 0 {
+          println!(
+            "{}",
+            view.style.dim(&format!(
+              "已隐藏 {hidden} 项已提交作业；加 --include-submitted 可查看"
+            ))
+          );
+        }
       } else {
         if course_id.is_none() {
           print!("课程 ID\t课程名称\t");
@@ -416,28 +582,37 @@ async fn assignments(client: &LmsClient, command: &AssignmentCommand, as_json: b
       if as_json {
         json_output(&json!({"activity":a,"my_submission":submitted}))?;
       } else {
+        let (_, emphasis) = assignment_status(&a, chrono::Utc::now());
+        let due =
+          deadline_emphasis(emphasis).paint(view.style, &model::beijing_time(model::deadline(&a)));
         println!(
-          "{}  [{}]\n开始：{}\n截止：{}",
-          terminal_text(&text(&a, "title")),
+          "{}  [{}]\n{}：{}\n{}：{}",
+          view.style.bold(&terminal_text(&text(&a, "title"))),
           activity_id,
+          view.style.bold("开始"),
           model::beijing_time(&a["start_time"]),
-          model::beijing_time(model::deadline(&a))
+          view.style.bold("截止"),
+          due
         );
         println!(
-          "\n题目：\n{}",
+          "\n{}：\n{}",
+          view.style.bold("题目"),
           model::plain_html(a["data"]["description"].as_str().unwrap_or(""))
             .lines()
             .map(terminal_text)
             .collect::<Vec<_>>()
             .join("\n")
         );
-        println!("\n题目附件：");
+        println!("\n{}：", view.style.bold("题目附件"));
         if let Some(uploads) = a["uploads"].as_array() {
           for u in uploads {
             println!("  {}  {}", text(u, "id"), terminal_text(&text(u, "name")));
           }
         }
-        println!("\n我的提交（含附件/评分/教师评语）：");
+        println!(
+          "\n{}：",
+          view.style.bold("我的提交（含附件/评分/教师评语）")
+        );
         json_output(&submitted)?;
       }
     }
@@ -478,14 +653,16 @@ async fn assignments(client: &LmsClient, command: &AssignmentCommand, as_json: b
         return Ok(());
       }
       eprintln!(
-        "即将正式提交：{} [{}]；本地附件 {} 个，已有附件 {} 个。",
+        "{}：{} [{}]；本地附件 {} 个，已有附件 {} 个。",
+        view.style.bold_yellow("即将正式提交"),
         terminal_text(&text(&a, "title")),
         activity_id,
         files.len(),
         upload_ids.len()
       );
       eprintln!(
-        "已有提交次数：{}；每次提交是独立版本，不会自动附带上一版附件。",
+        "{}：{}；每次提交是独立版本，不会自动附带上一版附件。",
+        view.style.dim("已有提交次数"),
         text(&a, "user_submit_count")
       );
       if !*yes {
@@ -515,14 +692,52 @@ async fn assignments(client: &LmsClient, command: &AssignmentCommand, as_json: b
         json_output(&receipt)?;
       } else {
         println!(
-          "作业提交成功。提交回执 ID：{}",
+          "{}。提交回执 ID：{}",
+          view.style.green("作业提交成功"),
           text(&receipt["submission"], "id")
         );
-        println!("可运行 xjtulms assignments show {activity_id} 核对。");
+        println!(
+          "{}",
+          view.style.dim(&format!(
+            "可运行 xjtulms assignments show {activity_id} 核对。"
+          ))
+        );
       }
     }
   }
   Ok(())
+}
+
+fn material_table(files: &[model::Material]) -> Table {
+  let mut table = Table::new(&[
+    Column::left("文件 ID"),
+    Column::right("字节数"),
+    Column::left("文件名"),
+  ]);
+  for file in files {
+    table.push(vec![
+      Cell::new(file.id.to_string()),
+      Cell::new(file.size.to_string()),
+      Cell::new(terminal_text(&file.name)),
+    ]);
+  }
+  table
+}
+
+fn recording_table(activities: &[Value]) -> Table {
+  let mut table = Table::new(&[
+    Column::left("录像活动 ID"),
+    Column::left("开始时间（北京时间）"),
+    Column::left("标题"),
+  ]);
+  for a in activities {
+    table.push(vec![
+      Cell::new(text(a, "id")),
+      Cell::new(model::beijing_time(&a["start_time"])),
+      Cell::new(terminal_text(&text(a, "title"))),
+    ]);
+  }
+  table
 }
 
 fn validate_file(path: &Path) -> Result<()> {
@@ -540,7 +755,12 @@ fn validate_file(path: &Path) -> Result<()> {
   Ok(())
 }
 
-async fn materials(client: &LmsClient, command: &MaterialCommand, as_json: bool) -> Result<()> {
+async fn materials(
+  client: &LmsClient,
+  command: &MaterialCommand,
+  as_json: bool,
+  view: View,
+) -> Result<()> {
   let course = match command {
     MaterialCommand::List { course_id } | MaterialCommand::Download { course_id, .. } => *course_id,
   };
@@ -549,6 +769,8 @@ async fn materials(client: &LmsClient, command: &MaterialCommand, as_json: bool)
     MaterialCommand::List { .. } => {
       if as_json {
         json_output(&list)?;
+      } else if view.aligned {
+        print_table(&material_table(&list), view, "没有课件。");
       } else {
         println!("文件 ID\t字节数\t文件名");
         for file in list {
@@ -586,7 +808,7 @@ async fn materials(client: &LmsClient, command: &MaterialCommand, as_json: bool)
         match result {
           Ok(d) => {
             if !as_json {
-              println!("已下载：{}", d.path.display());
+              println!("{}：{}", view.style.green("已下载"), d.path.display());
             }
             results.push(d);
           }
@@ -605,7 +827,12 @@ async fn materials(client: &LmsClient, command: &MaterialCommand, as_json: bool)
   Ok(())
 }
 
-async fn recordings(client: &LmsClient, command: &RecordingCommand, as_json: bool) -> Result<()> {
+async fn recordings(
+  client: &LmsClient,
+  command: &RecordingCommand,
+  as_json: bool,
+  view: View,
+) -> Result<()> {
   match command {
     RecordingCommand::List { course_id } => {
       let list: Vec<_> = client
@@ -616,6 +843,8 @@ async fn recordings(client: &LmsClient, command: &RecordingCommand, as_json: boo
         .collect();
       if as_json {
         json_output(&list)?;
+      } else if view.aligned {
+        print_table(&recording_table(&list), view, "没有录像。");
       } else {
         println!("录像活动 ID\t开始时间（北京时间）\t标题");
         for a in list {
@@ -675,7 +904,7 @@ async fn recordings(client: &LmsClient, command: &RecordingCommand, as_json: boo
           )));
         let result = download(&client.http, url, &path, *overwrite, as_json).await?;
         if !as_json {
-          println!("已下载：{}", result.path.display());
+          println!("{}：{}", view.style.green("已下载"), result.path.display());
         }
         results.push(result);
       }
@@ -747,7 +976,8 @@ mod tests {
         command: AssignmentCommand::List {
           course_id: None,
           pending: true,
-          all: false
+          all: false,
+          include_submitted: false
         }
       }
     ));
@@ -758,10 +988,59 @@ mod tests {
         command: AssignmentCommand::List {
           course_id: Some(7),
           pending: false,
-          all: false
+          all: false,
+          include_submitted: false
         }
       }
     ));
+  }
+
+  #[test]
+  fn unfinished_homework_is_the_default() {
+    // True when submitted homework is filtered out, i.e. only unfinished homework is listed.
+    let pending_only = |args: &[&str]| match Cli::try_parse_from(
+      std::iter::once("xjtulms").chain(args.iter().copied()),
+    )
+    .unwrap()
+    .command
+    {
+      Command::Assignments {
+        command:
+          AssignmentCommand::List {
+            pending,
+            include_submitted,
+            ..
+          },
+      } => !include_submitted || pending,
+      _ => panic!("not an assignment list"),
+    };
+    let unfinished: [&[&str]; 4] = [
+      &["assignments", "list"],
+      &["assignments", "list", "7"],
+      &["assignments", "list", "--all"],
+      &["assignments", "list", "--pending"],
+    ];
+    for args in unfinished {
+      assert!(pending_only(args), "{args:?}");
+    }
+    assert!(!pending_only(&[
+      "assignments",
+      "list",
+      "--include-submitted"
+    ]));
+    // When both are given, the last one wins.
+    assert!(!pending_only(&[
+      "assignments",
+      "list",
+      "--pending",
+      "--include-submitted"
+    ]));
+    assert!(pending_only(&[
+      "assignments",
+      "list",
+      "--include-submitted",
+      "--pending"
+    ]));
   }
 
   #[tokio::test]
@@ -773,7 +1052,7 @@ mod tests {
         ResponseTemplate::new(200)
           .set_body_json(json!({"courses":[{"id":7,"name":"课一"},{"id":8,"name":"课二"}]})),
       )
-      .expect(1)
+      .expect(2)
       .mount(&s)
       .await;
     for id in [7, 8] {
@@ -784,18 +1063,107 @@ mod tests {
           {"id":id*10+1,"submitted":true},{"id":id*10+2,"submitted":false}
         ],"total":2})),
         )
-        .expect(if id == 7 { 2 } else { 1 })
+        .expect(if id == 7 { 3 } else { 2 })
         .mount(&s)
         .await;
     }
     let c = LmsClient::for_test(s.uri().parse().unwrap(), 42).unwrap();
-    let all = assignment_list(&c, None, true, true).await.unwrap();
-    assert_eq!(all.len(), 2);
-    assert_eq!(all[0]["id"], 72);
-    assert_eq!(all[1]["id"], 82);
-    assert_eq!(all[0]["course_name"], "课一");
-    let single = assignment_list(&c, Some(7), true, false).await.unwrap();
+    // Default: unfinished homework of the current term.
+    let (unfinished, hidden) = assignment_list(&c, None, true, true).await.unwrap();
+    assert_eq!(hidden, 2);
+    assert_eq!(unfinished.len(), 2);
+    assert_eq!(unfinished[0]["id"], 72);
+    assert_eq!(unfinished[1]["id"], 82);
+    assert_eq!(unfinished[0]["course_name"], "课一");
+    let (single, hidden) = assignment_list(&c, Some(7), true, false).await.unwrap();
     assert_eq!(single, vec![json!({"id":72,"submitted":false})]);
+    assert_eq!(hidden, 1);
+    // --include-submitted keeps everything and hides nothing.
+    let (everything, hidden) = assignment_list(&c, None, false, true).await.unwrap();
+    assert_eq!(everything.len(), 4);
+    assert_eq!(hidden, 0);
+  }
+
+  fn utc(iso: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(iso)
+      .unwrap()
+      .with_timezone(&chrono::Utc)
+  }
+
+  #[test]
+  fn unfinished_homework_is_highlighted_by_urgency() {
+    let now = utc("2026-11-26T08:00:00Z");
+    let homework = |submitted: bool, deadline: Option<&str>| json!({"submitted": submitted, "deadline": deadline});
+    assert_eq!(
+      assignment_status(&homework(false, Some("2026-11-25T15:59:00Z")), now),
+      ("未提交", Emphasis::Red)
+    );
+    assert_eq!(
+      assignment_status(&homework(false, Some("2026-11-29T08:00:00Z")), now),
+      ("未提交", Emphasis::Yellow)
+    );
+    // One second past the three-day window is no longer "due soon".
+    assert_eq!(
+      assignment_status(&homework(false, Some("2026-11-29T08:00:01Z")), now),
+      ("未提交", Emphasis::Plain)
+    );
+    assert_eq!(
+      assignment_status(&homework(false, None), now),
+      ("未提交", Emphasis::Plain)
+    );
+    assert_eq!(
+      assignment_status(&homework(true, Some("2026-11-01T15:59:00Z")), now),
+      ("已提交", Emphasis::Green)
+    );
+    assert_eq!(deadline_emphasis(Emphasis::Green), Emphasis::Plain);
+    assert_eq!(deadline_emphasis(Emphasis::Red), Emphasis::Red);
+  }
+
+  #[test]
+  fn assignment_table_is_aligned_and_names_a_course_once() {
+    use unicode_width::UnicodeWidthStr;
+    let list = vec![
+      json!({"id":1,"course_id":7,"course_name":"课一","submitted":false,"deadline":"2026-12-25T15:59:00Z","title":"网络协议\n作业"}),
+      json!({"id":2,"course_id":7,"course_name":"课一","submitted":false,"deadline":"2026-11-20T15:59:00Z","title":"第二章作业"}),
+      json!({"id":3,"course_id":8,"course_name":"计算机组成原理","submitted":true,"deadline":"2026-11-01T15:59:00Z","title":"第一章作业"}),
+    ];
+    let table = assignment_table(&list, true, utc("2026-11-26T08:00:00Z"));
+    let plain = table.render(Style::PLAIN);
+    let colored = table.render(Style::COLOR);
+    // Color never changes the layout: dropping the escape sequences gives the plain table.
+    let strip = |text: &str| {
+      let mut out = String::new();
+      for (i, part) in text.split('\x1b').enumerate() {
+        if i == 0 {
+          out.push_str(part);
+        } else {
+          out.push_str(part.split_once('m').map_or("", |(_, rest)| rest));
+        }
+      }
+      out
+    };
+    assert_eq!(strip(&colored), plain);
+    assert!(colored.contains("\x1b[1;31m未提交\x1b[0m"));
+    assert!(colored.contains("\x1b[32m已提交\x1b[0m"));
+    let lines: Vec<&str> = plain.lines().collect();
+    assert_eq!(lines.len(), 5, "header, rule and three one-line rows");
+    assert!(lines[2].contains("网络协议 作业"));
+    assert_eq!(plain.matches("课一").count(), 1);
+    // Display column at which `needle` starts.
+    let column =
+      |line: &str, needle: &str| line.find(needle).map_or(usize::MAX, |i| line[..i].width());
+    let status = column(lines[0], "提交状态");
+    assert_eq!(column(lines[2], "未提交"), status);
+    assert_eq!(column(lines[3], "未提交"), status);
+    assert_eq!(column(lines[4], "已提交"), status);
+    assert_eq!(
+      column(lines[2], "网络协议 作业"),
+      column(lines[4], "第一章作业")
+    );
+    // Without course columns the first column is the assignment ID.
+    let single = assignment_table(&list, false, utc("2026-11-26T08:00:00Z")).render(Style::PLAIN);
+    assert!(single.lines().next().unwrap().starts_with("作业 ID"));
+    assert!(single.lines().nth(2).unwrap().starts_with("1 "));
   }
 
   #[tokio::test]
@@ -830,7 +1198,7 @@ mod tests {
       dry_run: true,
       yes: true,
     };
-    assignments(&c, &cmd, true).await.unwrap();
+    assignments(&c, &cmd, true, View::PLAIN).await.unwrap();
     assert!(
       s.received_requests()
         .await
@@ -854,7 +1222,7 @@ mod tests {
       dry_run: false,
       yes: true,
     };
-    assert!(assignments(&c, &cmd, true).await.is_err());
+    assert!(assignments(&c, &cmd, true, View::PLAIN).await.is_err());
     assert!(s.received_requests().await.unwrap().is_empty());
   }
 }

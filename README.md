@@ -3,8 +3,8 @@
 西安交通大学 **思源学堂 2.0** 的 Rust 命令行客户端，目标站点固定为 <https://lms.xjtu.edu.cn/>。
 
 - 统一身份认证登录、会话保存、浏览器 Cookie 导入。
-- 查询课程、单门/所有课程的作业列表、题目、真实截止时间、附件、个人提交历史、评分与教师评语。
-- 简单 REPL，使用 `c`、`hw`、`show`、`send`、`up`、`m`、`vd` 等短命令。
+- 查询课程、单门/所有课程的作业列表（默认只看未完成/未提交）、题目、真实截止时间、附件、个人提交历史、评分与教师评语。
+- 简单 REPL，使用 `c`、`hw`、`show`、`send`、`up`、`m`、`vd` 等短命令；在终端里输出为对齐表格并带高亮。
 - 上传本地文件到个人资源库；通过本地文件或已上传文件 ID **正式提交个人普通作业**。
 - 下载单个课件或一门课的全部课件。
 - 查询并下载 RMS v5 课程录像，支持电脑/PPT、老师画面两种机位。
@@ -44,7 +44,7 @@ xjtulms repl
 ```text
 lms> c
 lms> hw
-lms> hw --pending
+lms> hw --include-submitted
 lms> hw 12345
 lms> show 67890
 lms> send 67890 -f "实验 报告.pdf" --dry-run
@@ -52,12 +52,12 @@ lms> h
 lms> q
 ```
 
-上述 ID 为示例，使用列表里显示的真实 ID。`hw` 不需要课程 ID，默认只汇总本学期进行中的课程；`hw --all` 可恢复跨学期汇总；`hw --pending` 在汇总后筛选未提交作业。
+上述 ID 为示例，使用列表里显示的真实 ID。`hw` 不需要课程 ID，默认只列本学期进行中课程里**未完成（未提交）**的作业；`hw --include-submitted` 同时列出已提交的；`hw --all` 恢复跨学期汇总。
 
 | 短命令 | 功能 |
 |---|---|
 | `c [--search 关键词] [--all]` | 默认本学期进行中的课程；`--all` 包含历史课程 |
-| `hw [课程ID 或 --all] [--pending]` | 默认本学期进行中课程的作业，也可按课程查或跨学期查 |
+| `hw [课程ID 或 --all] [--include-submitted]` | 默认本学期进行中课程里未完成（未提交）的作业；`--include-submitted` 含已提交，`--all` 跨学期 |
 | `show 作业ID` | 作业题目、提交、评分与评语 |
 | `his 作业ID` | 历次提交 |
 | `send 作业ID -f 文件` | 上传附件并正式提交；保留二次确认，可加 `--dry-run` |
@@ -76,9 +76,10 @@ lms> q
 - Ctrl-D 退出；输入命令时 Ctrl-C 清空当前行，网络操作时 Ctrl-C 取消当前操作并回到提示符。若提交被中断，应先核对服务端记录，不要直接重试。
 - 单条命令出错不会退出 REPL，也不会自动重试。仍可使用完整命令，如 `assignments list`。
 - 支持 `hw --json`、`--json hw`；也可以 `xjtulms --json repl` 让整个会话默认输出 JSON。通过 `--session-file` 指定的父会话配置会传入每条命令。
+- 终端里的 `c`、`hw`、`m`、`v` 输出为对齐表格并带高亮：表头加粗，未提交且已过截止时间为红色，三天内到期为黄色，已提交为绿色。输出到管道或重定向、`--json`、设置 `NO_COLOR=1` 或 `TERM=dumb` 时为纯文本（仍是制表符分隔）；`CLICOLOR_FORCE=1` 可在管道中保留彩色表格。
 - 文件路径或说明包含空格时必须加引号。这里**不是系统 shell**：不执行外部程序，不展开 `~`、`$变量`、管道或重定向；请使用相对路径或完整绝对路径。
 - REPL 中 `login` 仍隐藏输入密码，不支持 `login --password-stdin`，避免它吞掉后续命令。
-- 可以将短命令逐行从 stdin 传入，例如 `printf 'hw --pending --json\nq\n' | xjtulms repl`。管道模式无提示符；有命令失败时继续执行后续行，最终返回非零退出码。提交仍需明确 `--yes`，不会把下一行当成自动确认。
+- 可以将短命令逐行从 stdin 传入，例如 `printf 'hw --json\nq\n' | xjtulms repl`。管道模式无提示符；有命令失败时继续执行后续行，最终返回非零退出码。提交仍需明确 `--yes`，不会把下一行当成自动确认。
 
 ## 登录和安全
 
@@ -137,8 +138,9 @@ xjtulms --json courses | jq '.[] | {id, name}'
 # 默认本学期正在进行的课程；--all 恢复全部学期的课程/作业
 xjtulms courses --all
 xjtulms assignments list --all
+# 作业列表默认只列未完成（未提交）的；--include-submitted 同时列出已提交的
 xjtulms assignments list
-xjtulms assignments list --pending
+xjtulms assignments list --include-submitted
 xjtulms --json assignments list | jq '.[] | {course_id, course_name, id, title}'
 
 # 以下数字仅为示例，请替换为查询到的真实 ID。
@@ -146,7 +148,7 @@ COURSE_ID=12345
 HW_ID=67890
 
 xjtulms assignments list "$COURSE_ID"
-xjtulms assignments list "$COURSE_ID" --pending
+xjtulms assignments list "$COURSE_ID" --include-submitted
 xjtulms assignments show "$HW_ID"
 xjtulms --json assignments show "$HW_ID" > homework.json
 xjtulms assignments history "$HW_ID"
@@ -154,7 +156,7 @@ xjtulms assignments history "$HW_ID"
 
 - 课程 ID 可省略：默认先用 `/api/semesters` 的 `is_active` 匹配课程学期 ID，再用北京时间的开课/结课日期筛选（首尾日期均包含，未设结课日期不单独排除课程）。学校未标记当前学期时提示使用 `--all`，不根据月份或最新课程猜测。`courses --all`、`assignments list --all` 均包含历史、未开课及已结课课程。全课程输出增加课程 ID/课程名称列；JSON 仍为数组，各条目补充 `course_id`、`course_name`。传入课程 ID 的原用法和 JSON 格式保持兼容。
 - 每门课自动翻页，全课程查询最多同时访问 4 门课程，结果按课程列表顺序分组。若任何课程请求失败，明确报告该课程并非零退出，不把不完整结果冒充“所有作业”。
-- `--pending` 表示尚未提交，不保证仍在允许提交的时间范围内。
+- 作业列表默认只列**未完成（未提交）**的作业，按 `submitted != true` 判断，`--json` 同样默认过滤；`--include-submitted` 同时列出已提交的，`--pending` 与默认相同（保留兼容）。未提交不保证仍在允许提交的时间范围内。
 - `show` 包括题目、题目附件、个人最新提交、附件、分数及教师评语；尚无提交时为 `null` 或上游的空结构。
 - `history` 保留服务端 JSON 结构，展示个人历次提交。
 - 截止时间优先使用作业列表的 `deadline`，而不是简单把详情的 `end_time` 当成截止时间。部分课程的二者不同。
@@ -250,7 +252,7 @@ cargo test --locked
 | RMS 录像 | 实际完成令牌交换、机位查询，读取 64 KiB 视频片段验证 MP4 文件头；未为测试下载整节大录像 |
 | 上传、正式提交 | 按网站实际前端协议实现，并用本地 mock 验证；**未向真实账号上传测试垃圾文件、未提交真实作业** |
 | `--dry-run` | 真实站点只读验证；另有 mock 测试保证只产生 GET 请求 |
-| 离线自动化 | 46 项测试：学期匹配、课程日期边界、跨课程汇总与筛选、REPL 短命令/错误恢复/引号、分页、RSA、会话权限、提交载荷、S3/本地上传、下载完整性、防覆盖等 |
+| 离线自动化 | 55 项测试：学期匹配、课程日期边界、跨课程汇总与筛选、默认只列未完成作业与 `--include-submitted`、对齐表格、高亮开关、REPL 短命令/错误恢复/引号、分页、RSA、会话权限、提交载荷、S3/本地上传、下载完整性、防覆盖等 |
 
 边界：支持普通个人附件/文字作业，不支持在线测验作答、草稿编辑、小组提交及特殊补交流程。上传支持本地 multipart 和 S3/WRPC，遇到七牛或 CC 专用上传协议会明确报错。录像支持当前 RMS v5 MP4。未实现 WebVPN URL 改写，校外不能直连时需先使用学校支持的网络接入方式。
 
@@ -258,7 +260,7 @@ cargo test --locked
 
 ## 实现与参考
 
-源码分为 `auth`、`session`、`api`、`submission`、`download`、`model`；CLI 位于 `src/main.rs`，短命令 REPL 位于 `src/repl.rs`，本地接口测试在 `tests/`。
+源码分为 `auth`、`session`、`api`、`submission`、`download`、`model`、`style`、`table`；CLI 位于 `src/main.rs`，短命令 REPL 位于 `src/repl.rs`，本地接口测试在 `tests/`。
 
 已对照用户提供的两个项目的认证和 LMS 协议：
 
