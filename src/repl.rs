@@ -11,6 +11,7 @@ use std::{
   borrow::Cow,
   io::{self, IsTerminal},
 };
+use unicode_width::UnicodeWidthStr;
 use xjtulms::style::{self, Style};
 
 const HELP: &str = r#"短命令（尖括号内容请替换为真实 ID）：
@@ -165,7 +166,36 @@ fn parse_line(line: &str, parent: &Cli) -> Result<Input> {
   }
   cli.json |= parent.json;
   cli.pretty |= parent.pretty;
+  cli.width = parent.width;
   Ok(Input::Command(Box::new(cli)))
+}
+
+/// Terminal columns for the tables: the live terminal size, else a usable `COLUMNS` value
+/// (piped output with forced alignment, or a test), else unlimited.
+fn columns_from(value: Option<&std::ffi::OsStr>, terminal: Option<usize>) -> Option<usize> {
+  terminal.or_else(|| {
+    value
+      .and_then(|v| v.to_str())
+      .and_then(|s| s.parse::<usize>().ok())
+      .filter(|columns| *columns >= 10)
+  })
+}
+
+fn terminal_columns(editor: Option<&mut Editor<PromptStyle, DefaultHistory>>) -> Option<usize> {
+  // `dimensions` asks the terminal itself; the editor used for input is reused when there is one.
+  let live = match editor {
+    Some(editor) => editor
+      .dimensions()
+      .map(|(columns, _rows)| usize::from(columns)),
+    None => Editor::<PromptStyle, DefaultHistory>::new()
+      .ok()
+      .and_then(|mut probe| {
+        probe
+          .dimensions()
+          .map(|(columns, _rows)| usize::from(columns))
+      }),
+  };
+  columns_from(std::env::var_os("COLUMNS").as_deref(), live)
 }
 
 /// Colors the prompt only. rustyline measures the plain prompt, so line editing stays aligned.
@@ -194,6 +224,53 @@ impl Hinter for PromptStyle {
   type Hint = String;
 }
 impl Validator for PromptStyle {}
+
+/// The start-up banner: the title and the key list share a line when the terminal is wide
+/// enough, otherwise the keys are packed onto as few lines as fit (never wrapped by the terminal).
+fn banner(style: Style, width: Option<usize>) -> String {
+  const KEYS: [(&str, &str, &str); 4] = [
+    ("c", " 查课程", "c 查课程"),
+    ("hw", " 查未完成作业", "hw 查未完成作业"),
+    ("h", " 帮助", "h 帮助"),
+    ("q", " 退出", "q 退出"),
+  ];
+  let title = "xjtulms REPL";
+  let colored = |key: &str, rest: &str| format!("{}{}", style.bold(key), rest);
+  let room = width.map_or(usize::MAX, |columns| columns.saturating_sub(1).max(1));
+  let all = KEYS
+    .iter()
+    .map(|(_, _, plain)| *plain)
+    .collect::<Vec<_>>()
+    .join(" · ");
+  if title.width() + 3 + all.width() <= room {
+    let keys = KEYS
+      .iter()
+      .map(|(key, rest, _)| colored(key, rest))
+      .collect::<Vec<_>>()
+      .join(" · ");
+    return format!("{} · {keys}", style.bold(title));
+  }
+  let mut lines: Vec<String> = Vec::new();
+  let mut used = 0;
+  for &(key, rest, plain) in &KEYS {
+    let wide = plain.width();
+    match lines.last_mut() {
+      Some(line) if used + 3 + wide <= room => {
+        line.push_str(" · ");
+        line.push_str(&colored(key, rest));
+        used += 3 + wide;
+      }
+      _ => {
+        lines.push(colored(key, rest));
+        used = wide;
+      }
+    }
+  }
+  std::iter::once(style.bold(title))
+    .chain(lines)
+    .collect::<Vec<_>>()
+    .join("\n")
+}
 
 /// Bold the command part of each help line; descriptions stay plain.
 fn highlight_help(help: &str, style: Style) -> String {
@@ -230,14 +307,7 @@ pub async fn run(mut parent: Cli) -> Result<()> {
     None
   };
   if interactive {
-    eprintln!(
-      "{} · {} 查课程 · {} 查未完成作业 · {} 帮助 · {} 退出",
-      style.bold("xjtulms REPL"),
-      style.bold("c"),
-      style.bold("hw"),
-      style.bold("h"),
-      style.bold("q")
-    );
+    eprintln!("{}", banner(style, terminal_columns(editor.as_mut())));
   }
   let mut had_errors = false;
   loop {
@@ -255,6 +325,8 @@ pub async fn run(mut parent: Cli) -> Result<()> {
       }
       line
     };
+    // Ask for the size before every command, so resizing the terminal takes effect at once.
+    parent.width = terminal_columns(editor.as_mut());
     match parse_line(&line, &parent) {
       Ok(Input::Empty) => {}
       Ok(Input::Help) => eprintln!("{}", highlight_help(HELP, style)),
@@ -295,6 +367,7 @@ mod tests {
       json: false,
       session_file: Some(PathBuf::from("parent-session.json")),
       pretty: false,
+      width: None,
       command: Command::Repl,
     }
   }
@@ -451,10 +524,51 @@ mod tests {
     };
     assert!(cli.json);
     p.pretty = true;
+    p.width = Some(80);
     let Input::Command(cli) = parse_line("me", &p).unwrap() else {
       panic!()
     };
     assert!(cli.pretty);
+    assert_eq!(cli.width, Some(80));
+  }
+
+  #[test]
+  fn banner_fits_the_terminal_without_wrapping() {
+    let wide = banner(Style::PLAIN, Some(200));
+    assert_eq!(
+      wide,
+      "xjtulms REPL · c 查课程 · hw 查未完成作业 · h 帮助 · q 退出"
+    );
+    assert_eq!(wide, banner(Style::PLAIN, None));
+    assert_eq!(wide, banner(Style::PLAIN, Some(60)));
+    let narrow = banner(Style::PLAIN, Some(40));
+    assert_eq!(
+      narrow,
+      "xjtulms REPL\nc 查课程 · hw 查未完成作业 · h 帮助\nq 退出"
+    );
+    // Each key stays whole: below about 16 columns a key is wider than the terminal.
+    assert_eq!(banner(Style::PLAIN, Some(20)).lines().count(), 4);
+    for width in [200, 60, 40, 20, 16] {
+      assert!(
+        banner(Style::PLAIN, Some(width))
+          .lines()
+          .all(|line| line.width() < width),
+        "{width} columns"
+      );
+    }
+    assert_eq!(banner(Style::PLAIN, Some(14)).lines().count(), 5);
+    let colored = banner(Style::COLOR, Some(40));
+    assert!(colored.contains("\x1b[1mxjtulms REPL\x1b[0m\n\x1b[1mc\x1b[0m 查课程"));
+  }
+
+  #[test]
+  fn table_width_comes_from_the_terminal_and_otherwise_from_columns() {
+    let columns: Option<&std::ffi::OsStr> = Some(std::ffi::OsStr::new("120"));
+    assert_eq!(columns_from(None, Some(100)), Some(100));
+    assert_eq!(columns_from(columns, None), Some(120));
+    assert_eq!(columns_from(Some(std::ffi::OsStr::new("9")), None), None);
+    assert_eq!(columns_from(Some(std::ffi::OsStr::new("wide")), None), None);
+    assert_eq!(columns_from(None, None), None);
   }
 
   #[test]

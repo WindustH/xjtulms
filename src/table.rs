@@ -1,6 +1,9 @@
 //! Aligned tables for the interactive REPL. One-shot commands keep tab-separated lines.
+//!
+//! In a narrow terminal a table is narrowed to the terminal width instead of wrapping:
+//! long text columns are cut (marked with `…`) so that every row stays on one line.
 use std::fmt::Write as _;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::style::Style;
 
@@ -38,6 +41,8 @@ impl Emphasis {
 pub struct Column {
   pub header: &'static str,
   pub align: Align,
+  /// Long free text (a title, a name): the first to give way when the terminal is narrow.
+  pub flex: bool,
 }
 
 impl Column {
@@ -45,6 +50,16 @@ impl Column {
     Self {
       header,
       align: Align::Left,
+      flex: false,
+    }
+  }
+
+  /// A left-aligned column of long text that may be cut to fit the terminal.
+  pub const fn flex(header: &'static str) -> Self {
+    Self {
+      header,
+      align: Align::Left,
+      flex: true,
     }
   }
 
@@ -52,6 +67,83 @@ impl Column {
     Self {
       header,
       align: Align::Right,
+      flex: false,
+    }
+  }
+}
+
+/// `text` shortened to at most `width` display columns; a cut is marked with `…`.
+pub fn truncate(text: &str, width: usize) -> String {
+  if text.width() <= width {
+    return text.to_owned();
+  }
+  if width == 0 {
+    return String::new();
+  }
+  let room = width - 1;
+  let mut out = String::new();
+  let mut used = 0;
+  for c in text.chars() {
+    let w = c.width().unwrap_or(0);
+    if used + w > room {
+      break;
+    }
+    out.push(c);
+    used += w;
+  }
+  out.push('…');
+  out
+}
+
+/// Narrow the columns until the whole row fits `limit` display columns. Flexible columns give
+/// way first, in proportion to their natural width; if that is not enough (a very narrow
+/// terminal) every column is shaved, widest first.
+fn fit_widths(columns: &[Column], widths: &mut [usize], limit: usize) {
+  let n = widths.len();
+  if n == 0 {
+    return;
+  }
+  let gutters = 2 * (n - 1);
+  let total = |w: &[usize]| w.iter().sum::<usize>() + gutters;
+  if total(widths) <= limit {
+    return;
+  }
+  let flex: Vec<usize> = (0..n).filter(|&i| columns[i].flex).collect();
+  if !flex.is_empty() {
+    let rest: usize = (0..n)
+      .filter(|i| !columns[*i].flex)
+      .map(|i| widths[i])
+      .sum();
+    let budget = limit.saturating_sub(rest + gutters);
+    let natural: usize = flex.iter().map(|&i| widths[i]).sum();
+    if natural > budget {
+      for &i in &flex {
+        widths[i] = (budget * widths[i] / natural).max(1);
+      }
+      // Rounding may leave the group a little too wide: take it from the widest.
+      let mut extra = flex
+        .iter()
+        .map(|&i| widths[i])
+        .sum::<usize>()
+        .saturating_sub(budget);
+      while extra > 0 {
+        let widest = flex
+          .iter()
+          .copied()
+          .max_by_key(|i| (widths[*i], usize::MAX - *i));
+        match widest {
+          Some(i) if widths[i] > 1 => widths[i] -= 1,
+          _ => break,
+        }
+        extra -= 1;
+      }
+    }
+  }
+  while total(widths) > limit {
+    let widest = (0..n).max_by_key(|i| (widths[*i], usize::MAX - *i));
+    match widest {
+      Some(i) if widths[i] > 1 => widths[i] -= 1,
+      _ => break,
     }
   }
 }
@@ -100,10 +192,8 @@ impl Table {
     self.rows.is_empty()
   }
 
-  /// Bold header, a rule, then rows whose cells are separated by two spaces. A CJK character
-  /// counts as two columns, so Chinese and ASCII text line up in the terminal.
-  pub fn render(&self, style: Style) -> String {
-    let last = self.columns.len().saturating_sub(1);
+  /// Column widths that hold every header and cell in full.
+  fn natural_widths(&self) -> Vec<usize> {
     let mut widths: Vec<_> = self.columns.iter().map(|c| c.header.width()).collect();
     for row in &self.rows {
       for (i, cell) in row.iter().enumerate() {
@@ -112,6 +202,27 @@ impl Table {
         }
       }
     }
+    widths
+  }
+
+  /// Whether `render` shows every cell in full at this terminal width.
+  pub fn fits(&self, width: usize) -> bool {
+    let widths = self.natural_widths();
+    widths.iter().sum::<usize>() + 2 * widths.len().saturating_sub(1) < width
+  }
+
+  /// Bold header, a rule, then rows whose cells are separated by two spaces. A CJK character
+  /// counts as two columns, so Chinese and ASCII text line up in the terminal.
+  ///
+  /// With `width` (the terminal width) no line is wider than that: long cells are cut.
+  pub fn render(&self, style: Style, width: Option<usize>) -> String {
+    let last = self.columns.len().saturating_sub(1);
+    let mut widths = self.natural_widths();
+    if let Some(limit) = width {
+      // One column spare: a line that reaches the last column may wrap in some terminals.
+      fit_widths(&self.columns, &mut widths, limit.saturating_sub(1).max(1));
+    }
+    let clip = |i: usize, text: &str| truncate(text, widths[i]);
     // `plain` is measured, `colored` is printed; both describe the same text. The last
     // column gets no trailing padding, but a right-aligned one still lines up on the right.
     let fit = |i: usize, plain: &str, colored: String| -> String {
@@ -127,7 +238,10 @@ impl Table {
       .columns
       .iter()
       .enumerate()
-      .map(|(i, c)| fit(i, c.header, style.bold(c.header)))
+      .map(|(i, c)| {
+        let header = clip(i, c.header);
+        fit(i, &header, style.bold(&header))
+      })
       .collect();
     writeln!(out, "{}", header.join("  ")).ok();
     let rule = "-".repeat(widths.iter().sum::<usize>() + 2 * last);
@@ -137,7 +251,10 @@ impl Table {
         .iter()
         .take(self.columns.len())
         .enumerate()
-        .map(|(i, c)| fit(i, &c.text, c.emphasis.paint(style, &c.text)))
+        .map(|(i, c)| {
+          let text = clip(i, &c.text);
+          fit(i, &text, c.emphasis.paint(style, &text))
+        })
         .collect();
       writeln!(out, "{}", cells.join("  ")).ok();
     }
@@ -186,7 +303,7 @@ mod tests {
   fn columns_line_up_and_cjk_counts_as_two() {
     // Header widths are 7, 8 and 6; the first data row is the widest in each column.
     let lines: Vec<_> = table()
-      .render(Style::PLAIN)
+      .render(Style::PLAIN, None)
       .lines()
       .map(str::to_owned)
       .collect();
@@ -201,13 +318,101 @@ mod tests {
   #[test]
   fn color_does_not_change_the_layout() {
     let table = table();
-    let colored = table.render(Style::COLOR);
+    let colored = table.render(Style::COLOR, None);
     assert!(colored.contains("\x1b[1;31m计算机网络\x1b[0m"));
     assert!(colored.contains("\x1b[1m字节数\x1b[0m"));
-    assert_eq!(plain(&colored), table.render(Style::PLAIN));
+    assert_eq!(plain(&colored), table.render(Style::PLAIN, None));
     assert_eq!(
-      plain(&table.render(Style::PLAIN)),
-      table.render(Style::PLAIN)
+      plain(&table.render(Style::PLAIN, None)),
+      table.render(Style::PLAIN, None)
     );
+  }
+
+  fn wide_table() -> Table {
+    let mut table = Table::new(&[
+      Column::left("作业 ID"),
+      Column::flex("课程名称"),
+      Column::flex("标题"),
+      Column::left("截止"),
+    ]);
+    table.push(vec![
+      Cell::new("1789493"),
+      Cell::new("计算机组成与结构专题实验"),
+      Cell::emphasized("ch11-File-System-Implementation 第六章作业", Emphasis::Red),
+      Cell::new("11-26 23:59"),
+    ]);
+    table.push(vec![
+      Cell::new("7"),
+      Cell::new("OS"),
+      Cell::new("第二次作业"),
+      Cell::new("12-13 23:59"),
+    ]);
+    table
+  }
+
+  #[test]
+  fn truncate_marks_the_cut_and_never_splits_a_wide_character() {
+    assert_eq!(truncate("计算机网络原理", 7), "计算机…");
+    assert_eq!(truncate("计算机网络原理", 8), "计算机…");
+    assert_eq!(truncate("计算机网络原理", 12), "计算机网络…");
+    assert_eq!(truncate("计算机网络原理", 14), "计算机网络原理");
+    assert_eq!(truncate("abcdef", 4), "abc…");
+    assert_eq!(truncate("abcdef", 1), "…");
+    assert_eq!(truncate("abcdef", 0), "");
+    assert_eq!(truncate("", 3), "");
+  }
+
+  #[test]
+  fn a_wide_table_is_cut_to_the_terminal_width() {
+    let table = wide_table();
+    let natural = table.render(Style::PLAIN, None);
+    assert!(natural.lines().all(|l| l.width() > 60));
+    assert_eq!(natural, table.render(Style::PLAIN, Some(400)));
+    // 60 columns leave 34 for the two text columns: 12 for the course, 21 for the title.
+    let narrow = table.render(Style::PLAIN, Some(60));
+    for line in narrow.lines() {
+      assert!(line.width() <= 60, "{line} is {} columns", line.width());
+    }
+    let lines: Vec<&str> = narrow.lines().collect();
+    // Short fixed columns keep their content; the long ones are cut and marked.
+    assert!(lines[2].contains("1789493"));
+    assert!(lines[2].contains("11-26 23:59"));
+    assert!(lines[2].contains('…'));
+    assert!(lines[3].contains("OS") && lines[3].contains("第二次作业"));
+    assert_eq!(
+      narrow.matches('…').count(),
+      2,
+      "both long cells of the first row"
+    );
+    // Color is added after the cut, so it never changes the layout.
+    let colored = table.render(Style::COLOR, Some(60));
+    assert_eq!(plain(&colored), narrow);
+    assert!(colored.lines().all(|l| plain(l).width() <= 60));
+    assert!(colored.contains("\x1b[1;31m") && colored.contains("…\x1b[0m"));
+  }
+
+  #[test]
+  fn fits_reports_whether_anything_would_be_cut() {
+    let wide = wide_table();
+    // The rule under the header is exactly as wide as the uncut table.
+    let natural = wide
+      .render(Style::PLAIN, None)
+      .lines()
+      .nth(1)
+      .unwrap()
+      .width();
+    assert!(!wide.fits(natural) && wide.fits(natural + 1));
+    assert!(wide.fits(200));
+    assert!(!wide.fits(60));
+    assert!(table().fits(28) && !table().fits(27));
+  }
+
+  #[test]
+  fn a_very_narrow_terminal_shaves_every_column() {
+    let plain = wide_table().render(Style::PLAIN, Some(12));
+    for line in plain.lines() {
+      assert!(line.width() <= 12, "{line} is {} columns", line.width());
+    }
+    assert_eq!(plain.lines().count(), 4);
   }
 }

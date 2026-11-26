@@ -8,6 +8,7 @@ use std::{
   io::{self, IsTerminal, Read, Write},
   path::{Path, PathBuf},
 };
+use unicode_width::UnicodeWidthStr;
 use xjtulms::{
   api::LmsClient,
   auth,
@@ -16,7 +17,7 @@ use xjtulms::{
   session::{self, Session},
   style::Style,
   submission::{Submission, check_assignment},
-  table::{Cell, Column, Emphasis, Table},
+  table::{Cell, Column, Emphasis, Table, truncate},
 };
 use zeroize::Zeroizing;
 
@@ -36,6 +37,9 @@ struct Cli {
   /// 交互模式（由 REPL 设置）：对齐表格并高亮
   #[arg(skip)]
   pretty: bool,
+  /// 终端列数（REPL 每次执行命令前刷新）：对齐表格不超出这个宽度
+  #[arg(skip)]
+  width: Option<usize>,
   #[command(subcommand)]
   command: Command,
 }
@@ -280,7 +284,7 @@ async fn run(cli: Cli) -> Result<()> {
       let profile = client.profile().await?;
       client.user_id = profile["id"].as_u64().context("用户 ID 缺失")?;
       client.snapshot()?.save(&session_path)?;
-      show_profile(&profile, cli.json, View::new(cli.pretty))?;
+      show_profile(&profile, cli.json, View::new(cli.pretty, cli.width))?;
       if !cli.json {
         eprintln!("会话已保存：{}（不保存密码）", session_path.display());
       }
@@ -304,7 +308,13 @@ async fn run(cli: Cli) -> Result<()> {
   }
   let saved = Session::load(&session_path)?;
   let client = LmsClient::new(Some(&saved))?;
-  let result = execute(&client, &cli.command, cli.json, View::new(cli.pretty)).await;
+  let result = execute(
+    &client,
+    &cli.command,
+    cli.json,
+    View::new(cli.pretty, cli.width),
+  )
+  .await;
   // Preserve rotated LMS cookies even after a read or a partially failed operation.
   if let Ok(current) = client.snapshot() {
     if let Err(e) = current.save(&session_path) {
@@ -320,6 +330,8 @@ struct View {
   /// Aligned tables for the interactive REPL; one-shot commands keep tab-separated lines.
   aligned: bool,
   style: Style,
+  /// Terminal width in columns; an aligned table is cut to fit it instead of wrapping.
+  width: Option<usize>,
 }
 
 impl View {
@@ -327,14 +339,16 @@ impl View {
   const PLAIN: Self = Self {
     aligned: false,
     style: Style::PLAIN,
+    width: None,
   };
 
   /// `pretty` is set by the REPL; color is then decided by the terminal and the environment.
-  fn new(pretty: bool) -> Self {
+  fn new(pretty: bool, width: Option<usize>) -> Self {
     if pretty {
       Self {
         aligned: true,
         style: Style::interactive(),
+        width,
       }
     } else {
       Self::PLAIN
@@ -342,12 +356,42 @@ impl View {
   }
 }
 
+/// A dim note made of parts joined by `；`. When the terminal is too narrow for one line,
+/// each part gets its own line (cut to the width), so the note itself never wraps.
+fn note(parts: &[&str], style: Style, width: Option<usize>) -> String {
+  let joined = parts.join("；");
+  let room = width.map_or(usize::MAX, |w| w.saturating_sub(1).max(1));
+  let lines: Vec<String> = if joined.width() <= room {
+    vec![joined]
+  } else {
+    parts.iter().map(|part| truncate(part, room)).collect()
+  };
+  lines
+    .iter()
+    .map(|line| style.dim(line))
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
 /// Print a table, or a dim note when there is nothing to list.
 fn print_table(table: &Table, view: View, empty: &str) {
   if table.is_empty() {
     println!("{}", view.style.dim(empty));
   } else {
-    print!("{}", table.render(view.style));
+    print!("{}", table.render(view.style, view.width));
+    if view.width.is_some_and(|width| !table.fits(width)) {
+      println!(
+        "{}",
+        note(
+          &[
+            "… 表示因终端宽度被截断的内容",
+            "加宽终端或用 --json 查看完整内容",
+          ],
+          view.style,
+          view.width
+        )
+      );
+    }
   }
 }
 
@@ -403,8 +447,8 @@ async fn execute(client: &LmsClient, command: &Command, as_json: bool, view: Vie
 fn course_table(courses: &[Value]) -> Table {
   let mut table = Table::new(&[
     Column::left("课程 ID"),
-    Column::left("课程名称"),
-    Column::left("所属学期"),
+    Column::flex("课程名称"),
+    Column::flex("所属学期"),
   ]);
   for c in courses {
     table.push(vec![
@@ -465,13 +509,13 @@ const ASSIGNMENT_COLUMNS: &[Column] = &[
   Column::left("作业 ID"),
   Column::left("提交状态"),
   Column::left("截止时间（北京时间）"),
-  Column::left("标题"),
+  Column::flex("标题"),
 ];
 
 fn assignment_table(list: &[Value], by_course: bool, now: chrono::DateTime<chrono::Utc>) -> Table {
   let mut columns = Vec::new();
   if by_course {
-    columns.extend([Column::left("课程 ID"), Column::left("课程名称")]);
+    columns.extend([Column::left("课程 ID"), Column::flex("课程名称")]);
   }
   columns.extend_from_slice(ASSIGNMENT_COLUMNS);
   let mut table = Table::new(&columns);
@@ -537,9 +581,14 @@ async fn assignments(
         if hidden > 0 {
           println!(
             "{}",
-            view.style.dim(&format!(
-              "已隐藏 {hidden} 项已提交作业；加 --include-submitted 可查看"
-            ))
+            note(
+              &[
+                &format!("已隐藏 {hidden} 项已提交作业"),
+                "加 --include-submitted 可查看",
+              ],
+              view.style,
+              view.width
+            )
           );
         }
       } else {
@@ -712,7 +761,7 @@ fn material_table(files: &[model::Material]) -> Table {
   let mut table = Table::new(&[
     Column::left("文件 ID"),
     Column::right("字节数"),
-    Column::left("文件名"),
+    Column::flex("文件名"),
   ]);
   for file in files {
     table.push(vec![
@@ -728,7 +777,7 @@ fn recording_table(activities: &[Value]) -> Table {
   let mut table = Table::new(&[
     Column::left("录像活动 ID"),
     Column::left("开始时间（北京时间）"),
-    Column::left("标题"),
+    Column::flex("标题"),
   ]);
   for a in activities {
     table.push(vec![
@@ -1121,15 +1170,14 @@ mod tests {
 
   #[test]
   fn assignment_table_is_aligned_and_names_a_course_once() {
-    use unicode_width::UnicodeWidthStr;
     let list = vec![
       json!({"id":1,"course_id":7,"course_name":"课一","submitted":false,"deadline":"2026-12-25T15:59:00Z","title":"网络协议\n作业"}),
       json!({"id":2,"course_id":7,"course_name":"课一","submitted":false,"deadline":"2026-11-20T15:59:00Z","title":"第二章作业"}),
       json!({"id":3,"course_id":8,"course_name":"计算机组成原理","submitted":true,"deadline":"2026-11-01T15:59:00Z","title":"第一章作业"}),
     ];
     let table = assignment_table(&list, true, utc("2026-11-26T08:00:00Z"));
-    let plain = table.render(Style::PLAIN);
-    let colored = table.render(Style::COLOR);
+    let plain = table.render(Style::PLAIN, None);
+    let colored = table.render(Style::COLOR, None);
     // Color never changes the layout: dropping the escape sequences gives the plain table.
     let strip = |text: &str| {
       let mut out = String::new();
@@ -1161,9 +1209,64 @@ mod tests {
       column(lines[4], "第一章作业")
     );
     // Without course columns the first column is the assignment ID.
-    let single = assignment_table(&list, false, utc("2026-11-26T08:00:00Z")).render(Style::PLAIN);
+    let single =
+      assignment_table(&list, false, utc("2026-11-26T08:00:00Z")).render(Style::PLAIN, None);
     assert!(single.lines().next().unwrap().starts_with("作业 ID"));
     assert!(single.lines().nth(2).unwrap().starts_with("1 "));
+  }
+
+  #[test]
+  fn notes_take_one_line_or_one_line_per_part() {
+    let parts = ["已隐藏 17 项已提交作业", "加 --include-submitted 可查看"];
+    let wide = note(&parts, Style::PLAIN, Some(80));
+    assert_eq!(
+      wide,
+      "已隐藏 17 项已提交作业；加 --include-submitted 可查看"
+    );
+    assert_eq!(wide, note(&parts, Style::PLAIN, None));
+    let narrow = note(&parts, Style::PLAIN, Some(40));
+    assert_eq!(
+      narrow,
+      "已隐藏 17 项已提交作业\n加 --include-submitted 可查看"
+    );
+    assert!(narrow.lines().all(|l| l.width() <= 39));
+    let tiny = note(&parts, Style::PLAIN, Some(12));
+    assert_eq!(tiny.lines().count(), 2);
+    assert!(tiny.lines().all(|l| l.width() <= 11 && l.ends_with('…')));
+    let colored = note(&parts, Style::COLOR, Some(80));
+    assert!(colored.starts_with("\x1b[2m") && colored.ends_with("\x1b[0m"));
+  }
+
+  #[test]
+  fn assignment_table_fits_a_narrow_terminal() {
+    let list = vec![json!({
+      "id": 1789493,
+      "course_id": 33608,
+      "course_name": "操作系统原理I",
+      "submitted": false,
+      "deadline": "2026-11-26T15:59:00Z",
+      "title": "ch11-File-System-Implementation",
+    })];
+    let table = assignment_table(&list, true, utc("2026-11-26T08:00:00Z"));
+    let colored = table.render(Style::COLOR, Some(90));
+    let strip = |text: &str| {
+      let mut out = String::new();
+      for (i, part) in text.split('\x1b').enumerate() {
+        if i == 0 {
+          out.push_str(part);
+        } else {
+          out.push_str(part.split_once('m').map_or("", |(_, rest)| rest));
+        }
+      }
+      out
+    };
+    let plain = strip(&colored);
+    assert_eq!(plain, table.render(Style::PLAIN, Some(90)));
+    assert!(plain.lines().all(|l| l.width() <= 90));
+    assert!(plain.lines().nth(2).unwrap().contains('…'));
+    assert!(plain.contains("1789493") && plain.contains("未提交") && plain.contains("23:59"));
+    // Without a width the same table is not cut.
+    assert!(!table.render(Style::PLAIN, None).contains('…'));
   }
 
   #[tokio::test]
