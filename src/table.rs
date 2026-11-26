@@ -13,6 +13,27 @@ pub enum Align {
   Right,
 }
 
+/// Base color of a column, so that different columns are told apart at a glance: identifiers
+/// are cyan, names blue, dates and times magenta, everything else uncolored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+  Default,
+  Cyan,
+  Blue,
+  Magenta,
+}
+
+impl Tone {
+  fn paint(self, style: Style, text: &str) -> String {
+    match self {
+      Self::Default => text.to_owned(),
+      Self::Cyan => style.bold_cyan(text),
+      Self::Blue => style.bold_blue(text),
+      Self::Magenta => style.bold_magenta(text),
+    }
+  }
+}
+
 /// Highlight of one cell. Columns are measured on the plain text, before color is added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Emphasis {
@@ -43,6 +64,8 @@ pub struct Column {
   pub align: Align,
   /// Long free text (a title, a name): the first to give way when the terminal is narrow.
   pub flex: bool,
+  /// Color of the column; a cell keeps its own highlight when it has one.
+  pub tone: Tone,
 }
 
 impl Column {
@@ -51,6 +74,7 @@ impl Column {
       header,
       align: Align::Left,
       flex: false,
+      tone: Tone::Default,
     }
   }
 
@@ -60,6 +84,7 @@ impl Column {
       header,
       align: Align::Left,
       flex: true,
+      tone: Tone::Default,
     }
   }
 
@@ -68,7 +93,14 @@ impl Column {
       header,
       align: Align::Right,
       flex: false,
+      tone: Tone::Default,
     }
+  }
+
+  /// Gives the column a base color.
+  pub fn tone(mut self, tone: Tone) -> Self {
+    self.tone = tone;
+    self
   }
 }
 
@@ -240,7 +272,7 @@ impl Table {
       .enumerate()
       .map(|(i, c)| {
         let header = clip(i, c.header);
-        fit(i, &header, style.bold(&header))
+        fit(i, &header, style.bold(&c.tone.paint(style, &header)))
       })
       .collect();
     writeln!(out, "{}", header.join("  ")).ok();
@@ -253,7 +285,11 @@ impl Table {
         .enumerate()
         .map(|(i, c)| {
           let text = clip(i, &c.text);
-          fit(i, &text, c.emphasis.paint(style, &text))
+          let colored = match c.emphasis {
+            Emphasis::Plain => self.columns[i].tone.paint(style, &text),
+            highlight => highlight.paint(style, &text),
+          };
+          fit(i, &text, colored)
         })
         .collect();
       writeln!(out, "{}", cells.join("  ")).ok();
@@ -389,6 +425,32 @@ mod tests {
     assert_eq!(plain(&colored), narrow);
     assert!(colored.lines().all(|l| plain(l).width() <= 60));
     assert!(colored.contains("\x1b[1;31m") && colored.contains("…\x1b[0m"));
+  }
+
+  #[test]
+  fn a_column_colors_the_cells_that_have_no_highlight_of_their_own() {
+    let mut table = Table::new(&[
+      Column::left("课程 ID").tone(Tone::Cyan),
+      Column::flex("课程名称").tone(Tone::Blue),
+      Column::left("截止时间").tone(Tone::Magenta),
+    ]);
+    table.push(vec![
+      Cell::new("7"),
+      Cell::new("操作系统"),
+      Cell::emphasized("11-26 23:59", Emphasis::Bold),
+    ]);
+    table.push(vec![Cell::new(""), Cell::new(""), Cell::new("12-13 23:59")]);
+    let colored = table.render(Style::COLOR, None);
+    // Header and plain cells take the color of their column; a highlighted cell keeps it.
+    assert!(colored.contains("\x1b[1m\x1b[1;36m课程 ID\x1b[0m\x1b[0m"));
+    assert!(colored.contains("\x1b[1;36m7\x1b[0m"));
+    assert!(colored.contains("\x1b[1m\x1b[1;34m课程名称\x1b[0m\x1b[0m"));
+    assert!(colored.contains("\x1b[1;34m操作系统\x1b[0m"));
+    assert!(colored.contains("\x1b[1m11-26 23:59\x1b[0m"));
+    assert!(colored.contains("\x1b[1;35m12-13 23:59\x1b[0m"));
+    // An empty cell stays empty (no escape sequences) and the layout does not change.
+    assert_eq!(plain(&colored), table.render(Style::PLAIN, None));
+    assert!(!table.render(Style::PLAIN, None).contains('\x1b'));
   }
 
   #[test]

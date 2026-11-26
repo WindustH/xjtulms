@@ -72,6 +72,14 @@ impl Style {
   pub fn bold_cyan(self, text: &str) -> String {
     self.wrap("1;36", text)
   }
+
+  pub fn bold_blue(self, text: &str) -> String {
+    self.wrap("1;34", text)
+  }
+
+  pub fn bold_magenta(self, text: &str) -> String {
+    self.wrap("1;35", text)
+  }
 }
 
 #[cfg(test)]
@@ -95,5 +103,13 @@ mod tests {
     );
     assert_eq!(style.dim(""), "");
     assert!(style.enabled());
+  }
+
+  #[test]
+  fn column_colors_are_bright_variants() {
+    let style = Style::COLOR;
+    assert_eq!(style.bold_blue("课"), "\x1b[1;34m课\x1b[0m");
+    assert_eq!(style.bold_magenta("课"), "\x1b[1;35m课\x1b[0m");
+    assert_eq!(Style::PLAIN.bold_blue("课"), "课");
   }
 }

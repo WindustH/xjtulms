@@ -17,7 +17,7 @@ use xjtulms::{
   session::{self, Session},
   style::Style,
   submission::{Submission, check_assignment},
-  table::{Cell, Column, Emphasis, Table, truncate},
+  table::{Cell, Column, Emphasis, Table, Tone, truncate},
 };
 use zeroize::Zeroizing;
 
@@ -446,9 +446,9 @@ async fn execute(client: &LmsClient, command: &Command, as_json: bool, view: Vie
 
 fn course_table(courses: &[Value]) -> Table {
   let mut table = Table::new(&[
-    Column::left("课程 ID"),
-    Column::flex("课程名称"),
-    Column::flex("所属学期"),
+    Column::left("课程 ID").tone(Tone::Cyan),
+    Column::flex("课程名称").tone(Tone::Blue),
+    Column::flex("所属学期").tone(Tone::Magenta),
   ]);
   for c in courses {
     table.push(vec![
@@ -480,7 +480,8 @@ async fn assignment_list(
 }
 
 /// Unfinished homework is highlighted by urgency: overdue in red, due within three days
-/// in yellow. Submitted homework is green; a pending homework with time left stays plain.
+/// in yellow. Submitted homework is green; a pending homework with time left has no highlight,
+/// so it shows the color of its column.
 fn assignment_status(a: &Value, now: chrono::DateTime<chrono::Utc>) -> (&'static str, Emphasis) {
   if a["submitted"] == true {
     return ("已提交", Emphasis::Green);
@@ -497,7 +498,8 @@ fn assignment_status(a: &Value, now: chrono::DateTime<chrono::Utc>) -> (&'static
   ("未提交", emphasis)
 }
 
-/// The due date follows the status highlight, but a submitted homework's date stays plain.
+/// The due date follows the status highlight, but a submitted homework's date has none
+/// (it then takes the color of the column).
 fn deadline_emphasis(emphasis: Emphasis) -> Emphasis {
   match emphasis {
     Emphasis::Green => Emphasis::Plain,
@@ -505,19 +507,26 @@ fn deadline_emphasis(emphasis: Emphasis) -> Emphasis {
   }
 }
 
-const ASSIGNMENT_COLUMNS: &[Column] = &[
-  Column::left("作业 ID"),
-  Column::left("提交状态"),
-  Column::left("截止时间（北京时间）"),
-  Column::flex("标题"),
-];
+/// Columns of one course's homework. Identifiers, dates and names carry the color of their
+/// column; the status keeps the urgency highlight and the title stays uncolored.
+fn assignment_columns() -> Vec<Column> {
+  vec![
+    Column::left("作业 ID").tone(Tone::Cyan),
+    Column::left("提交状态"),
+    Column::left("截止时间（北京时间）").tone(Tone::Magenta),
+    Column::flex("标题"),
+  ]
+}
 
 fn assignment_table(list: &[Value], by_course: bool, now: chrono::DateTime<chrono::Utc>) -> Table {
   let mut columns = Vec::new();
   if by_course {
-    columns.extend([Column::left("课程 ID"), Column::flex("课程名称")]);
+    columns.extend([
+      Column::left("课程 ID").tone(Tone::Cyan),
+      Column::flex("课程名称").tone(Tone::Blue),
+    ]);
   }
-  columns.extend_from_slice(ASSIGNMENT_COLUMNS);
+  columns.extend(assignment_columns());
   let mut table = Table::new(&columns);
   let mut course = None;
   for a in list {
@@ -759,7 +768,7 @@ async fn assignments(
 
 fn material_table(files: &[model::Material]) -> Table {
   let mut table = Table::new(&[
-    Column::left("文件 ID"),
+    Column::left("文件 ID").tone(Tone::Cyan),
     Column::right("字节数"),
     Column::flex("文件名"),
   ]);
@@ -775,8 +784,8 @@ fn material_table(files: &[model::Material]) -> Table {
 
 fn recording_table(activities: &[Value]) -> Table {
   let mut table = Table::new(&[
-    Column::left("录像活动 ID"),
-    Column::left("开始时间（北京时间）"),
+    Column::left("录像活动 ID").tone(Tone::Cyan),
+    Column::left("开始时间（北京时间）").tone(Tone::Magenta),
     Column::flex("标题"),
   ]);
   for a in activities {
