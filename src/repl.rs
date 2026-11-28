@@ -1,104 +1,25 @@
 //! Small interactive frontend: aliases become ordinary CLI commands.
 //! No shell execution, no implicit submission, no on-disk command history.
-use crate::{AssignmentCommand, Cli, Command, MaterialCommand, RecordingCommand, run_with_cancel};
+use crate::{
+  AssignmentCommand, Cli, Command, MaterialCommand, RecordingCommand, View, run_with_cancel,
+  shortcuts,
+};
 use anyhow::{Context, Result, bail, ensure};
-use clap::Parser;
 use rustyline::{
-  Editor, completion::Completer, error::ReadlineError, highlight::Highlighter, hint::Hinter,
-  history::DefaultHistory, validate::Validator,
+  Editor,
+  completion::Completer,
+  error::ReadlineError,
+  highlight::{CmdKind, Highlighter},
+  hint::Hinter,
+  history::DefaultHistory,
+  validate::Validator,
 };
 use std::{
   borrow::Cow,
   io::{self, IsTerminal},
 };
 use unicode_width::UnicodeWidthStr;
-use xjtulms::{
-  codes,
-  style::{self, Style},
-};
-
-const HELP: &str = r#"短命令（尖括号内容请替换为真实 ID）：
-  c [--search 关键词] [--all]     本学期进行中的课程；--all 包含历史课程
-  hw [课程ID | --all] [--include-submitted]
-                                 只看未完成（未提交）的作业；--include-submitted 含已提交；
-                                 --all 含历史课程
-  show <作业ID>                  题目、提交、评分和评语
-  his <作业ID>                   提交历史
-  send <作业ID> -f <文件>         提交作业；仍需二次确认
-       [--comment 说明] [--dry-run]  可先预览，不上传、不提交
-  up <文件>                      只上传文件，不提交作业
-  m <课程ID>                     课件列表
-  md <课程ID> --id <文件ID>       下载课件；--all 下载整门课
-  v <课程ID>                     录像列表
-  vs <录像ID>                    查看可用机位
-  vd <录像ID> [--track all]       下载录像；默认电脑/PPT 画面
-    列表最左一列是操作码（0、1、2…），可代替对应的 ID，每次查询后重新编号：
-    hw/m/v 的课程、show/his/send 的作业、md --id 的课件、vs/vd 的录像各用各的编号
-  me                             登录状态
-  login [-u 学号] / logout       登录 / 删除本机会话
-  h / help / ?                   查看本帮助；h hw 查看某条命令选项
-  q / quit / exit                退出（也可 Ctrl-D）
-
-可以使用 ↑/↓ 翻阅本次会话的历史命令；不会保存到磁盘。
-路径或说明含空格时加引号，例如：send 123 -f "实验 报告.pdf" --dry-run
-支持 --json 和原有完整命令；这里不是系统 shell，不展开 ~、$变量、管道或重定向。"#;
-
-#[derive(Debug)]
-struct Alias {
-  short: &'static str,
-  command: &'static [&'static str],
-}
-
-const ALIASES: &[Alias] = &[
-  Alias {
-    short: "c",
-    command: &["courses"],
-  },
-  Alias {
-    short: "hw",
-    command: &["assignments", "list"],
-  },
-  Alias {
-    short: "show",
-    command: &["assignments", "show"],
-  },
-  Alias {
-    short: "his",
-    command: &["assignments", "history"],
-  },
-  Alias {
-    short: "send",
-    command: &["assignments", "submit"],
-  },
-  Alias {
-    short: "up",
-    command: &["upload"],
-  },
-  Alias {
-    short: "m",
-    command: &["materials", "list"],
-  },
-  Alias {
-    short: "md",
-    command: &["materials", "download"],
-  },
-  Alias {
-    short: "v",
-    command: &["recordings", "list"],
-  },
-  Alias {
-    short: "vs",
-    command: &["recordings", "sources"],
-  },
-  Alias {
-    short: "vd",
-    command: &["recordings", "download"],
-  },
-  Alias {
-    short: "me",
-    command: &["status"],
-  },
-];
+use xjtulms::{codes, style::Style};
 
 /// Replaces the operation codes of a command by the IDs of the lists the last queries showed.
 /// Returns (kind, code, ID) for every number that stood for something else.
@@ -174,28 +95,19 @@ fn parse_line(line: &str, parent: &Cli) -> Result<Input> {
     words.remove(0);
     words.push("--help".into());
   }
-  // Allow both `hw --json` and `--json hw`, including a per-command session file.
-  let mut i = 0;
-  while let Some(word) = words.get(i) {
-    match word.as_str() {
-      "--json" => i += 1,
-      "--session-file" => i += 2,
-      _ if word.starts_with("--session-file=") => i += 1,
-      _ => break,
-    }
-  }
-  if let Some(alias) = words
-    .get(i)
-    .and_then(|s| ALIASES.iter().find(|a| a.short == s))
-  {
-    words.splice(i..=i, alias.command.iter().map(|s| s.to_string()));
-  }
   let explicit_session = words
     .iter()
     .any(|s| s == "--session-file" || s.starts_with("--session-file="));
-  let mut cli = match Cli::try_parse_from(std::iter::once("xjtulms".to_owned()).chain(words)) {
+  let width = columns(console::Term::stderr());
+  let mut cli = match shortcuts::parse(words.into_iter().map(Into::into).collect(), width) {
     Ok(cli) => cli,
-    Err(error) if !error.use_stderr() => return Ok(Input::Message(error.to_string())),
+    Err(error) if !error.use_stderr() => {
+      return Ok(Input::Message(shortcuts::help_text(
+        &error,
+        Style::stderr(),
+        width,
+      )));
+    }
     Err(error) => return Err(error.into()),
   };
   ensure!(
@@ -216,8 +128,7 @@ fn parse_line(line: &str, parent: &Cli) -> Result<Input> {
     cli.session_file = parent.session_file.clone();
   }
   cli.json |= parent.json;
-  cli.pretty |= parent.pretty;
-  cli.width = parent.width;
+  cli.view = parent.view;
   cli.codes = parent.codes.clone();
   Ok(Input::Command(Box::new(cli)))
 }
@@ -233,27 +144,81 @@ fn columns_from(value: Option<&std::ffi::OsStr>, terminal: Option<usize>) -> Opt
   })
 }
 
-fn terminal_columns(editor: Option<&mut Editor<PromptStyle, DefaultHistory>>) -> Option<usize> {
-  // `dimensions` asks the terminal itself; the editor used for input is reused when there is one.
-  let live = match editor {
-    Some(editor) => editor
-      .dimensions()
-      .map(|(columns, _rows)| usize::from(columns)),
-    None => Editor::<PromptStyle, DefaultHistory>::new()
-      .ok()
-      .and_then(|mut probe| {
-        probe
-          .dimensions()
-          .map(|(columns, _rows)| usize::from(columns))
-      }),
-  };
+fn columns(term: console::Term) -> Option<usize> {
+  let live = term
+    .size_checked()
+    .map(|(_, cols)| usize::from(cols))
+    .filter(|n| *n > 0);
   columns_from(std::env::var_os("COLUMNS").as_deref(), live)
 }
 
-/// Colors the prompt only. rustyline measures the plain prompt, so line editing stays aligned.
+pub fn output_columns() -> Option<usize> {
+  columns(console::Term::stdout())
+}
+
 struct PromptStyle(Style);
 
 impl Highlighter for PromptStyle {
+  fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
+    if !self.0.enabled() {
+      return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.char_indices().peekable();
+    let mut command_position = true;
+    let mut session_value = false;
+    let mut options = true;
+    while let Some((start, ch)) = chars.next() {
+      if ch.is_whitespace() {
+        out.push(ch);
+        continue;
+      }
+      // Keep quotes, escapes and unfinished input intact while the user is editing.
+      let mut quote = None;
+      let mut current = ch;
+      loop {
+        match current {
+          '\\' if quote != Some('\'') => {
+            chars.next();
+          }
+          '"' | '\'' if quote == Some(current) => quote = None,
+          '"' | '\'' if quote.is_none() => quote = Some(current),
+          _ => {}
+        }
+        if chars
+          .peek()
+          .is_none_or(|(_, next)| next.is_whitespace() && quote.is_none())
+        {
+          break;
+        }
+        current = chars.next().unwrap().1;
+      }
+      let end = chars.peek().map_or(line.len(), |(index, _)| *index);
+      let token = &line[start..end];
+      if session_value {
+        out.push_str(token);
+        session_value = false;
+      } else if options && token.starts_with('-') {
+        session_value = token == "--session-file";
+        options = token != "--";
+        out.push_str(&self.0.bold_blue(token));
+      } else if command_position {
+        out.push_str(&self.0.bold_cyan(token));
+        command_position = matches!(
+          token,
+          "xjtulms" | "h" | "?" | "help" | "assignments" | "homework" | "materials" | "recordings"
+        );
+      } else {
+        out.push_str(token);
+      }
+    }
+    Cow::Owned(out)
+  }
+
+  fn highlight_char(&self, _: &str, _: usize, _: CmdKind) -> bool {
+    self.0.enabled()
+  }
+
   fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
     &'s self,
     prompt: &'p str,
@@ -324,27 +289,97 @@ fn banner(style: Style, width: Option<usize>) -> String {
     .join("\n")
 }
 
-/// Bold the command part of each help line; descriptions stay plain.
-fn highlight_help(help: &str, style: Style) -> String {
-  help
-    .lines()
-    .map(|line| {
-      // Command lines start with two spaces; a longer indent continues the line above.
-      let Some(spec) = line.strip_prefix("  ").filter(|s| !s.starts_with(' ')) else {
-        return line.to_owned();
-      };
-      let end = spec.find("  ").unwrap_or(spec.len());
-      format!("  {}{}", style.bold(&spec[..end]), &spec[end..])
-    })
-    .collect::<Vec<_>>()
-    .join("\n")
+/// Measure the plain text first so CJK glyphs and ANSI styling share the same layout.
+fn help(style: Style, width: Option<usize>) -> String {
+  use xjtulms::table::wrap;
+
+  let room = width.unwrap_or(100).saturating_sub(1).max(8);
+  let name_width = shortcuts::entries()
+    .map(|e| e.name.width())
+    .max()
+    .unwrap_or(0);
+  let args_width = shortcuts::entries()
+    .map(|e| e.args.width())
+    .max()
+    .unwrap_or(0);
+  let arg_col = 2 + name_width + 2;
+  let desc_col = arg_col + args_width + 2;
+  let wide = room >= desc_col + 20;
+  let mut lines = vec![style.bold("短命令")];
+  for (group, entries) in shortcuts::GROUPS {
+    lines.push(String::new());
+    lines.push(style.bold_blue(group));
+    for entry in *entries {
+      let name = style.bold_cyan(entry.name);
+      let pad = " ".repeat(name_width - entry.name.width() + 2);
+      if wide {
+        let mut desc = wrap(entry.description, room - desc_col).into_iter();
+        lines.push(format!(
+          "  {name}{pad}{}{}{}",
+          style.dim(entry.args),
+          " ".repeat(args_width - entry.args.width() + 2),
+          desc.next().unwrap_or_default(),
+        ));
+        lines.extend(desc.map(|line| format!("{}{line}", " ".repeat(desc_col))));
+      } else {
+        let mut args = wrap(entry.args, room.saturating_sub(arg_col).max(2)).into_iter();
+        let first = args.next().unwrap_or_default();
+        if first.is_empty() {
+          lines.push(format!("  {name}"));
+        } else {
+          lines.push(format!("  {name}{pad}{}", style.dim(&first)));
+          lines.extend(args.map(|s| format!("{}{}", " ".repeat(arg_col), style.dim(&s))));
+        }
+        lines.extend(
+          wrap(entry.description, room - 4)
+            .iter()
+            .map(|s| format!("    {s}")),
+        );
+      }
+    }
+  }
+  lines.push(String::new());
+  lines.push(style.bold_blue("会话操作"));
+  for (keys, action) in [
+    ("h / help / ?", "查看帮助，h send 查看提交参数"),
+    ("q / quit / exit", "退出，也可按 Ctrl-D"),
+  ] {
+    if room >= 42 {
+      let mut description = wrap(action, room - 20).into_iter();
+      lines.push(format!(
+        "  {}{}{}",
+        style.bold_cyan(keys),
+        " ".repeat(18 - keys.width()),
+        description.next().unwrap_or_default()
+      ));
+      lines.extend(description.map(|line| format!("{}{line}", " ".repeat(20))));
+    } else {
+      lines.extend(
+        wrap(keys, room - 2)
+          .iter()
+          .map(|line| format!("  {}", style.bold_cyan(line))),
+      );
+      lines.extend(
+        wrap(action, room - 4)
+          .iter()
+          .map(|line| format!("    {line}")),
+      );
+    }
+  }
+  lines.push(String::new());
+  for hint in [
+    "↑/↓ 翻阅历史。列表中的操作码可代替同类 ID，每次查询后重新编号。",
+    "路径含空格时加引号。加 --json 查看完整数据。",
+  ] {
+    lines.extend(wrap(hint, room).iter().map(|line| style.dim(line)));
+  }
+  lines.join("\n")
 }
 
 pub async fn run(mut parent: Cli) -> Result<()> {
   let interactive = io::stdin().is_terminal();
   // Aligned and highlighted output is for a terminal (or CLICOLOR_FORCE); a pipe stays plain.
-  parent.pretty = style::aligned();
-  let style = Style::interactive();
+  let style = Style::stderr();
   // Without the file-history feature, rustyline uses only MemHistory.
   let mut editor = if interactive {
     let config = rustyline::Config::builder()
@@ -359,13 +394,14 @@ pub async fn run(mut parent: Cli) -> Result<()> {
     None
   };
   if interactive {
-    eprintln!("{}", banner(style, terminal_columns(editor.as_mut())));
+    eprintln!("{}", banner(style, columns(console::Term::stderr())));
   }
   // The operation codes of the lists this session has shown; each kind is explained once.
   let codes: codes::Shared = Default::default();
   parent.codes = codes.clone();
   let mut explained = std::collections::HashSet::new();
   let mut had_errors = false;
+  let mut connection = None;
   loop {
     let line = if let Some(editor) = editor.as_mut() {
       match editor.readline("lms> ") {
@@ -382,10 +418,10 @@ pub async fn run(mut parent: Cli) -> Result<()> {
       line
     };
     // Ask for the size before every command, so resizing the terminal takes effect at once.
-    parent.width = terminal_columns(editor.as_mut());
+    parent.view = View::terminal(true);
     match parse_line(&line, &parent) {
       Ok(Input::Empty) => {}
-      Ok(Input::Help) => eprintln!("{}", highlight_help(HELP, style)),
+      Ok(Input::Help) => eprintln!("{}", help(style, columns(console::Term::stderr()))),
       Ok(Input::Exit) => break,
       Ok(Input::Message(message)) => eprint!("{message}"),
       Ok(Input::Command(mut cli)) => {
@@ -406,7 +442,7 @@ pub async fn run(mut parent: Cli) -> Result<()> {
           let note = format!("操作码 {code} → {} {id}", kind.label());
           eprintln!("{}", style.dim(&note));
         }
-        if let Err(error) = run_with_cancel(*cli).await {
+        if let Err(error) = run_with_cancel(*cli, &mut connection).await {
           eprintln!("{}：{error:#}", style.bold_red("错误"));
           had_errors = true;
         }
@@ -415,7 +451,7 @@ pub async fn run(mut parent: Cli) -> Result<()> {
             // Three parts: one line when the terminal is wide enough, else one part per line.
             let hint = kind.hint();
             let parts: Vec<&str> = hint.split('；').collect();
-            let lines = xjtulms::table::sentence(&parts, parent.width)
+            let lines = xjtulms::table::sentence(&parts, columns(console::Term::stderr()))
               .iter()
               .map(|line| style.dim(line))
               .collect::<Vec<_>>()
@@ -446,8 +482,7 @@ mod tests {
     Cli {
       json: false,
       session_file: Some(PathBuf::from("parent-session.json")),
-      pretty: false,
-      width: None,
+      view: View::PLAIN,
       codes: Default::default(),
       command: Command::Repl,
     }
@@ -604,13 +639,13 @@ mod tests {
       panic!()
     };
     assert!(cli.json);
-    p.pretty = true;
-    p.width = Some(80);
+    p.view.aligned = true;
+    p.view.width = Some(80);
     let Input::Command(cli) = parse_line("me", &p).unwrap() else {
       panic!()
     };
-    assert!(cli.pretty);
-    assert_eq!(cli.width, Some(80));
+    assert!(cli.view.aligned);
+    assert_eq!(cli.view.width, Some(80));
   }
 
   #[test]
@@ -682,18 +717,29 @@ mod tests {
 
   #[test]
   fn highlighting_only_adds_escapes_and_keeps_the_text() {
-    let colored = highlight_help(HELP, Style::COLOR);
-    assert!(colored.contains("\x1b[1mhw [课程ID | --all] [--include-submitted]\x1b[0m\n"));
-    assert!(colored.contains("  \x1b[1mme\x1b[0m                             登录状态"));
-    // Continuation lines and prose are left alone.
-    assert!(colored.contains("\n       [--comment 说明] [--dry-run]  可先预览，不上传、不提交"));
-    assert_eq!(highlight_help(HELP, Style::PLAIN), HELP);
+    for width in [20, 40, 80, 110] {
+      let plain = help(Style::PLAIN, Some(width));
+      assert!(plain.lines().all(|line| line.width() < width));
+      assert!(plain.contains("课程与作业") && plain.contains("课件与录像"));
+    }
+    assert!(help(Style::COLOR, Some(80)).contains("\x1b[1;36mshow\x1b[0m"));
     let prompt = PromptStyle(Style::COLOR).highlight_prompt("lms> ", true);
     assert_eq!(prompt, "\x1b[1;36mlms\x1b[0m\x1b[2m> \x1b[0m");
     assert_eq!(
       PromptStyle(Style::PLAIN).highlight_prompt("lms> ", true),
       "lms> "
     );
+  }
+
+  #[test]
+  fn editing_keeps_quoted_flags_and_utf8_arguments_intact() {
+    let input = r#"--json send 42 --comment "保留 --yes" -f 实验报告.pdf"#;
+    let helper = PromptStyle(Style::COLOR);
+    let rendered = helper.highlight(input, input.len());
+    assert_eq!(console::strip_ansi_codes(&rendered), input);
+    assert!(rendered.contains("\x1b[1;36msend\x1b[0m"));
+    assert!(rendered.contains("\x1b[1;34m--comment\x1b[0m"));
+    assert!(rendered.contains(r#""保留 --yes""#));
   }
 
   #[test]

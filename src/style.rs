@@ -1,6 +1,6 @@
-//! Highlighting for the interactive REPL.
+//! Highlighting for terminal output.
 //!
-//! One-shot commands, `--json`, pipes and redirections stay plain, so scripts and copy-paste keep
+//! By default, pipes and redirections stay plain, so scripts and copy-paste keep
 //! working. `NO_COLOR` and `TERM=dumb` turn color off; `CLICOLOR_FORCE=1` keeps the interactive
 //! look in a pipe (for `less -R` and tests).
 use std::io::IsTerminal;
@@ -15,7 +15,7 @@ fn forced() -> bool {
   std::env::var_os("CLICOLOR_FORCE").is_some_and(|value| value != "0")
 }
 
-/// Whether REPL output uses the aligned layout: a terminal, or forced color.
+/// Whether stdout uses the aligned layout: a terminal, or forced color.
 pub fn aligned() -> bool {
   std::io::stdout().is_terminal() || forced()
 }
@@ -30,10 +30,18 @@ impl Style {
   /// Highlight for the interactive REPL: on a terminal or with `CLICOLOR_FORCE`, unless
   /// `NO_COLOR` is set or the terminal is dumb.
   pub fn interactive() -> Self {
+    Self::for_terminal(std::io::stdout().is_terminal())
+  }
+
+  pub fn stderr() -> Self {
+    Self::for_terminal(std::io::stderr().is_terminal())
+  }
+
+  fn for_terminal(is_terminal: bool) -> Self {
     let dumb = std::env::var_os("TERM").is_some_and(|term| term == "dumb");
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
     Self {
-      enabled: !no_color && (forced() || (std::io::stdout().is_terminal() && !dumb)),
+      enabled: !no_color && !dumb && (forced() || is_terminal),
     }
   }
 

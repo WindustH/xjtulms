@@ -1,4 +1,4 @@
-//! Aligned tables for the interactive REPL. One-shot commands keep tab-separated lines.
+//! Aligned tables for terminal output.
 //!
 //! In a narrow terminal a table is narrowed to the terminal width instead of wrapping:
 //! long text columns are cut (marked with `…`) so that every row stays on one line.
@@ -286,6 +286,13 @@ impl Table {
     self.rows.push(row);
   }
 
+  pub fn number_rows(&mut self, header: &'static str) {
+    self.columns.insert(0, Column::right(header));
+    for (i, row) in self.rows.iter_mut().enumerate() {
+      row.insert(0, Cell::emphasized(i.to_string(), Emphasis::Bold));
+    }
+  }
+
   pub fn is_empty(&self) -> bool {
     self.rows.is_empty()
   }
@@ -307,6 +314,48 @@ impl Table {
   pub fn fits(&self, width: usize) -> bool {
     let widths = self.natural_widths();
     widths.iter().sum::<usize>() + 2 * widths.len().saturating_sub(1) < width
+  }
+
+  /// A narrow screen can show complete values by stacking fields within each row.
+  pub fn render_records(&self, style: Style, width: usize) -> String {
+    let room = width.saturating_sub(1).max(2);
+    let mut lines = Vec::new();
+    for row in &self.rows {
+      if !lines.is_empty() {
+        lines.push(String::new());
+      }
+      for (col, cell) in self
+        .columns
+        .iter()
+        .zip(row)
+        .filter(|(_, c)| !c.text.is_empty())
+      {
+        let lead = col.header.width() + 2;
+        let inline = lead + 10 <= room;
+        let indent = if inline {
+          lead
+        } else {
+          2.min(room.saturating_sub(2))
+        };
+        let pad = " ".repeat(indent);
+        if !inline {
+          lines.extend(wrap(col.header, room).iter().map(|s| style.dim(s)));
+        }
+        for (n, part) in wrap(&cell.text, room - indent).iter().enumerate() {
+          let value = match cell.emphasis {
+            Emphasis::Plain => col.tone.paint(style, part),
+            highlight => highlight.paint(style, part),
+          };
+          if n == 0 && inline {
+            lines.push(format!("{}  {value}", style.dim(col.header)));
+          } else {
+            lines.push(format!("{pad}{value}"));
+          }
+        }
+      }
+    }
+    lines.push(String::new());
+    lines.join("\n")
   }
 
   /// Bold header, a rule, then rows whose cells are separated by two spaces. A CJK character
@@ -548,6 +597,17 @@ mod tests {
     assert!(wide.fits(200));
     assert!(!wide.fits(60));
     assert!(table().fits(28) && !table().fits(27));
+  }
+
+  #[test]
+  fn narrow_records_keep_ids_and_titles_readable() {
+    let table = wide_table();
+    let colored = table.render_records(Style::COLOR, 30);
+    let text = plain(&colored);
+    assert_eq!(text, table.render_records(Style::PLAIN, 30));
+    assert!(text.lines().all(|line| line.width() < 30));
+    assert!(text.contains("作业 ID  1789493") && text.contains("第二次作业"));
+    assert!(!text.contains('…'));
   }
 
   #[test]

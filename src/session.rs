@@ -12,7 +12,7 @@ use url::Url;
 pub const LMS: &str = "https://lms.xjtu.edu.cn/";
 
 /// Only LMS cookies are persisted, never CAS cookies or the password.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub struct Session {
   pub version: u8,
   pub cookie: String,

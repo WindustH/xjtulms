@@ -88,6 +88,20 @@ async fn homework_detail_uses_real_deadline_from_list() {
 }
 
 #[tokio::test]
+async fn group_homework_is_identified_before_reading_my_submission() {
+  let s = MockServer::start().await;
+  Mock::given(path("/api/activities/9"))
+    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+      "id":9,"course_id":7,"type":"homework","submit_by_group":true
+    })))
+    .mount(&s)
+    .await;
+  let err = client(&s).assignment_with_submission(9).await.unwrap_err();
+  assert!(err.to_string().contains("小组作业"));
+  assert_eq!(s.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn expired_login_html_and_malformed_lists_are_not_empty_success() {
   let s = MockServer::start().await;
   for response in [

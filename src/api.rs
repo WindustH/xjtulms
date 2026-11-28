@@ -164,11 +164,15 @@ impl LmsClient {
 
   /// Scope by the school's active semester, never by the largest ID or newest enrollment.
   pub async fn selected_courses(&self, all: bool) -> Result<Vec<Value>> {
-    let courses = self.courses().await?;
-    if all || courses.is_empty() {
+    if all {
+      return self.courses().await;
+    }
+    let (courses, terms) = tokio::join!(self.courses(), self.get("/api/semesters"));
+    let courses = courses?;
+    if courses.is_empty() {
       return Ok(courses);
     }
-    let terms = array(self.get("/api/semesters").await?, "semesters")?;
+    let terms = array(terms?, "semesters")?;
     let mut active = HashSet::new();
     for term in terms.iter().filter(|t| t["is_active"] == true) {
       active.insert(term["id"].as_u64().context("当前学期缺少 ID")?);
@@ -230,26 +234,29 @@ impl LmsClient {
         .unwrap_or_else(|| format!("课程 {id}"));
       courses.push((id, name));
     }
-    let mut requests = stream::iter(courses.into_iter().map(|(id, name)| async move {
-      let mut list = self.assignments(id).await.with_context(|| {
-        format!(
-          "读取课程 {id}（{}）作业失败；未返回不完整的全课程列表",
-          crate::model::terminal_text(&name)
-        )
-      })?;
-      for activity in &mut list {
-        let object = activity.as_object_mut().context("作业列表条目不是对象")?;
-        object.insert("course_id".into(), json!(id));
-        object.insert("course_name".into(), json!(name));
-      }
-      Ok::<_, anyhow::Error>(list)
-    }))
-    .buffered(4);
-    let mut result = Vec::new();
-    while let Some(list) = requests.next().await {
-      result.extend(list?);
+    let mut requests = stream::iter(courses.into_iter().enumerate().map(
+      |(index, (id, name))| async move {
+        let mut list = self.assignments(id).await.with_context(|| {
+          format!(
+            "读取课程 {id}（{}）作业失败；未返回不完整的全课程列表",
+            crate::model::terminal_text(&name)
+          )
+        })?;
+        for activity in &mut list {
+          let object = activity.as_object_mut().context("作业列表条目不是对象")?;
+          object.insert("course_id".into(), json!(id));
+          object.insert("course_name".into(), json!(name));
+        }
+        Ok::<_, anyhow::Error>((index, list))
+      },
+    ))
+    .buffer_unordered(4);
+    let mut batches = Vec::new();
+    while let Some(batch) = requests.next().await {
+      batches.push(batch?);
     }
-    Ok(result)
+    batches.sort_unstable_by_key(|(index, _)| *index);
+    Ok(batches.into_iter().flat_map(|(_, items)| items).collect())
   }
 
   pub async fn paginated(&self, path: &str, key: &str) -> Result<Vec<Value>> {
@@ -305,7 +312,25 @@ impl LmsClient {
 
   /// The real due date can be present only in the list endpoint, not the detail.
   pub async fn assignment(&self, id: u64) -> Result<Value> {
-    let mut detail = self.activity(id).await?;
+    self
+      .with_assignment_brief(id, self.activity(id).await?)
+      .await
+  }
+
+  pub async fn assignment_with_submission(&self, id: u64) -> Result<(Value, Value)> {
+    let detail = self.activity(id).await?;
+    ensure!(detail["type"] == "homework", "该活动不是作业");
+    ensure!(
+      detail["submit_by_group"] != true,
+      "小组作业请在网页端查看提交记录（当前 CLI 只读取个人提交）"
+    );
+    tokio::try_join!(
+      self.with_assignment_brief(id, detail),
+      self.my_submission(id)
+    )
+  }
+
+  async fn with_assignment_brief(&self, id: u64, mut detail: Value) -> Result<Value> {
     ensure!(detail["type"] == "homework", "该活动不是作业");
     let course = detail["course_id"]
       .as_u64()

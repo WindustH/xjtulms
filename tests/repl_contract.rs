@@ -14,6 +14,9 @@ fn repl_env(input: &str, env: &[(&str, &str)]) -> std::process::Output {
     .arg("--session-file")
     .arg(d.path().join("nonexistent.json"))
     .arg("repl")
+    .env("TERM", "xterm-256color")
+    .env_remove("NO_COLOR")
+    .env_remove("CLICOLOR_FORCE")
     .envs(env.iter().copied())
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
@@ -80,9 +83,10 @@ fn highlighting_is_off_in_a_pipe_unless_color_is_forced() {
   let text = String::from_utf8_lossy(&plain.stderr);
   assert!(!text.contains('\x1b'), "a pipe must stay plain for scripts");
 
-  let forced = repl_env("h\nbad-command\n", &[("CLICOLOR_FORCE", "1")]);
+  let forced = repl_env("h\nh send\nbad-command\n", &[("CLICOLOR_FORCE", "1")]);
   let text = String::from_utf8_lossy(&forced.stderr);
-  assert!(text.contains("\x1b[1mhw [课程ID | --all] [--include-submitted]\x1b[0m\n"));
+  assert!(text.contains("\x1b[1;36mhw\x1b[0m"));
+  assert!(text.contains("--dry-run\x1b[0m"));
   assert!(text.contains("\x1b[1;31m错误\x1b[0m："));
   // Same words as before, and the failed command is still reported.
   assert!(text.contains("bad-command"));
@@ -96,4 +100,37 @@ fn highlighting_is_off_in_a_pipe_unless_color_is_forced() {
     !String::from_utf8_lossy(&muted.stderr).contains('\x1b'),
     "NO_COLOR wins over forced color"
   );
+}
+
+#[test]
+fn shell_shortcuts_share_the_canonical_help() {
+  let bin = env!("CARGO_BIN_EXE_xjtulms");
+  for args in [
+    vec!["--json", "--session-file", "hw", "send", "--help"],
+    vec!["help", "send"],
+    vec!["assignments", "submit", "--help"],
+  ] {
+    let out = Command::new(bin).args(args).output().unwrap();
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("assignments submit") && text.contains("--dry-run"));
+  }
+}
+
+#[test]
+fn narrow_detailed_help_fits_with_and_without_color() {
+  use unicode_width::UnicodeWidthStr;
+  for color in ["0", "1"] {
+    let out = repl_env(
+      "h send\nq\n",
+      &[("COLUMNS", "34"), ("CLICOLOR_FORCE", color)],
+    );
+    assert!(out.status.success() && out.stdout.is_empty());
+    let text = String::from_utf8(out.stderr).unwrap();
+    let plain = console::strip_ansi_codes(&text);
+    assert!(plain.contains("--comment-file") && plain.contains("正式提交"));
+    assert_eq!(text.contains('\x1b'), color == "1");
+    assert!(plain.lines().all(|line| line.width() < 34), "{plain}");
+  }
 }

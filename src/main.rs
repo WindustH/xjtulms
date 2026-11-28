@@ -1,4 +1,5 @@
 mod repl;
+mod shortcuts;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -25,22 +26,25 @@ use zeroize::Zeroizing;
 #[derive(Parser)]
 #[command(
   version,
+  after_help = shortcuts::cli_help(),
+  styles = shortcuts::help_styles(),
   about = "西安交通大学思源学堂 LMS CLI",
   long_about = "交大 LMS CLI：课程、作业、上传、课件和 RMS 课程录像。\n账号密码不会写入配置；只保存 LMS 会话。正式提交作业需要确认。"
 )]
 struct Cli {
   /// 输出 JSON，适合 jq/脚本；进度与提示写到 stderr
-  #[arg(long, global = true)]
+  #[arg(long, help_heading = "全局选项", global = true)]
   json: bool,
   /// 会话文件路径（包含登录凭据，请妥善保护）
-  #[arg(long, global = true, env = "XJTULMS_SESSION_FILE")]
+  #[arg(
+    long,
+    help_heading = "全局选项",
+    global = true,
+    env = "XJTULMS_SESSION_FILE"
+  )]
   session_file: Option<PathBuf>,
-  /// 交互模式（由 REPL 设置）：对齐表格并高亮
   #[arg(skip)]
-  pretty: bool,
-  /// 终端列数（REPL 每次执行命令前刷新）：对齐表格不超出这个宽度
-  #[arg(skip)]
-  width: Option<usize>,
+  view: View,
   /// 操作码（由 REPL 设置）：最近一次查询结果的行号，可代替对应的 ID
   #[arg(skip)]
   codes: codes::Shared,
@@ -54,6 +58,7 @@ enum Command {
   Repl,
   /// 通过交大统一身份认证登录，或导入浏览器 Cookie
   Login {
+    /// 学号或 NetID
     #[arg(short, long, env = "XJTULMS_USERNAME")]
     username: Option<String>,
     /// 从 stdin 读取密码；默认隐藏输入，也支持 XJTULMS_PASSWORD
@@ -72,6 +77,7 @@ enum Command {
     /// 显示所有已选课程，包括历史、未开始及已结束的课程
     #[arg(long)]
     all: bool,
+    /// 按课程名称搜索
     #[arg(short, long)]
     search: Option<String>,
   },
@@ -112,11 +118,18 @@ enum AssignmentCommand {
     include_submitted: bool,
   },
   /// 查看题目、截止时间、附件及我的最新提交/评分
-  Show { activity_id: u64 },
+  Show {
+    /// 作业列表中的作业 ID
+    activity_id: u64,
+  },
   /// 查看我在此作业中的历次提交
-  History { activity_id: u64 },
+  History {
+    /// 作业列表中的作业 ID
+    activity_id: u64,
+  },
   /// 上传附件并正式提交；--dry-run 不执行任何上传/提交
   Submit {
+    /// 作业列表中的作业 ID
     activity_id: u64,
     /// 本地文件，可重复指定
     #[arg(short, long = "file")]
@@ -130,6 +143,7 @@ enum AssignmentCommand {
     /// 从 UTF-8 文件读取提交说明
     #[arg(long)]
     comment_file: Option<PathBuf>,
+    /// 预览本次提交的内容和附件
     #[arg(long)]
     dry_run: bool,
     /// 跳过确认，供明确要提交的脚本使用
@@ -140,18 +154,21 @@ enum AssignmentCommand {
 
 #[derive(Subcommand)]
 enum MaterialCommand {
-  List {
-    course_id: u64,
-  },
+  /// 列出课程中的课件及文件 ID
+  List { course_id: u64 },
   /// 下载指定课程的课件；必须指定 --id 或 --all
   Download {
     course_id: u64,
+    /// 从课件列表中选择文件 ID
     #[arg(long, required_unless_present = "all", conflicts_with = "all")]
     id: Option<u64>,
+    /// 下载该课程的全部课件
     #[arg(long)]
     all: bool,
+    /// 下载目录
     #[arg(short, long, default_value = "downloads")]
     output: PathBuf,
+    /// 覆盖已存在的文件
     #[arg(long)]
     overwrite: bool,
   },
@@ -183,31 +200,51 @@ enum RecordingCommand {
     lesson_id: u64,
     #[arg(long, value_enum, default_value = "encoder")]
     track: Track,
+    /// 下载目录
     #[arg(short, long, default_value = "downloads")]
     output: PathBuf,
+    /// 覆盖已存在的文件
     #[arg(long)]
     overwrite: bool,
   },
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
-  let cli = Cli::parse();
+  let width = repl::output_columns();
+  let mut cli =
+    shortcuts::parse(std::env::args_os().skip(1).collect(), width).unwrap_or_else(|e| {
+      if e.use_stderr() {
+        e.exit();
+      }
+      print!("{}", shortcuts::help_text(&e, Style::interactive(), width));
+      std::process::exit(e.exit_code());
+    });
+  cli.view = View::terminal(false);
   let result = if matches!(&cli.command, Command::Repl) {
     repl::run(cli).await
   } else {
-    run_with_cancel(cli).await
+    run_with_cancel(cli, &mut None).await
   };
   if let Err(err) = result {
-    eprintln!("错误：{err:#}");
+    eprintln!("{}：{err:#}", Style::stderr().bold_red("错误"));
     std::process::exit(1);
   }
 }
 
-async fn run_with_cancel(cli: Cli) -> Result<()> {
+struct Connection {
+  path: PathBuf,
+  saved: Session,
+  client: LmsClient,
+}
+
+async fn run_with_cancel(cli: Cli, connection: &mut Option<Connection>) -> Result<()> {
   tokio::select! {
-    result=run(cli)=>result,
-    _=tokio::signal::ctrl_c()=>Err(anyhow::anyhow!("操作被取消；若正在提交作业，请先在网站核对状态，不要直接重试")),
+    result=run(cli, connection)=>result,
+    _=tokio::signal::ctrl_c()=>{
+      *connection = None;
+      anyhow::bail!("操作被取消；若正在提交作业，请先在网站核对状态，不要直接重试");
+    },
   }
 }
 
@@ -243,7 +280,7 @@ fn show_profile(profile: &Value, as_json: bool, view: View) -> Result<()> {
   }
 }
 
-async fn run(cli: Cli) -> Result<()> {
+async fn run(cli: Cli, connection: &mut Option<Connection>) -> Result<()> {
   let session_path = cli
     .session_file
     .clone()
@@ -288,13 +325,15 @@ async fn run(cli: Cli) -> Result<()> {
       let profile = client.profile().await?;
       client.user_id = profile["id"].as_u64().context("用户 ID 缺失")?;
       client.snapshot()?.save(&session_path)?;
-      show_profile(&profile, cli.json, View::new(cli.pretty, cli.width))?;
+      *connection = None;
+      show_profile(&profile, cli.json, cli.view)?;
       if !cli.json {
         eprintln!("会话已保存：{}（不保存密码）", session_path.display());
       }
       return Ok(());
     }
     Command::Logout => {
+      *connection = None;
       match std::fs::remove_file(&session_path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -311,19 +350,27 @@ async fn run(cli: Cli) -> Result<()> {
     _ => {}
   }
   let saved = Session::load(&session_path)?;
-  let client = LmsClient::new(Some(&saved))?;
-  let result = execute(
-    &client,
-    &cli.command,
-    cli.json,
-    View::new(cli.pretty, cli.width),
-    &cli.codes,
-  )
-  .await;
+  // Reload the small session file to notice account changes made by another process.
+  if connection
+    .as_ref()
+    .is_none_or(|c| c.path != session_path || c.saved != saved)
+  {
+    let client = LmsClient::new(Some(&saved))?;
+    *connection = Some(Connection {
+      path: session_path.clone(),
+      saved,
+      client,
+    });
+  }
+  let active = connection.as_mut().expect("initialized connection");
+  let result = execute(&active.client, &cli.command, cli.json, cli.view, &cli.codes).await;
   // Preserve rotated LMS cookies even after a read or a partially failed operation.
-  if let Ok(current) = client.snapshot() {
-    if let Err(e) = current.save(&session_path) {
-      eprintln!("警告：会话更新保存失败：{e}");
+  if let Ok(current) = active.client.snapshot() {
+    if current != active.saved {
+      match current.save(&session_path) {
+        Ok(()) => active.saved = current,
+        Err(e) => eprintln!("警告：会话更新保存失败：{e}"),
+      }
     }
   }
   result
@@ -332,28 +379,35 @@ async fn run(cli: Cli) -> Result<()> {
 /// How human-readable output is rendered.
 #[derive(Clone, Copy)]
 struct View {
-  /// Aligned tables for the interactive REPL; one-shot commands keep tab-separated lines.
+  number_rows: bool,
   aligned: bool,
   style: Style,
   /// Terminal width in columns; an aligned table is cut to fit it instead of wrapping.
   width: Option<usize>,
 }
 
+impl Default for View {
+  fn default() -> Self {
+    Self::PLAIN
+  }
+}
+
 impl View {
   /// Plain output: no alignment changes, no escape sequences.
   const PLAIN: Self = Self {
+    number_rows: false,
     aligned: false,
     style: Style::PLAIN,
     width: None,
   };
 
-  /// `pretty` is set by the REPL; color is then decided by the terminal and the environment.
-  fn new(pretty: bool, width: Option<usize>) -> Self {
-    if pretty {
+  fn terminal(in_repl: bool) -> Self {
+    if xjtulms::style::aligned() {
       Self {
+        number_rows: in_repl,
         aligned: true,
         style: Style::interactive(),
-        width,
+        width: repl::output_columns(),
       }
     } else {
       Self::PLAIN
@@ -373,9 +427,18 @@ fn note(parts: &[&str], style: Style, width: Option<usize>) -> String {
 }
 
 /// Print a table, or a dim note when there is nothing to list.
+fn print_list(mut table: Table, view: View, empty: &str) {
+  if view.number_rows {
+    table.number_rows("操作码");
+  }
+  print_table(&table, view, empty);
+}
+
 fn print_table(table: &Table, view: View, empty: &str) {
   if table.is_empty() {
     println!("{}", view.style.dim(empty));
+  } else if let Some(width) = view.width.filter(|&w| w <= 52 && !table.fits(w)) {
+    print!("{}", table.render_records(view.style, width));
   } else {
     print!("{}", table.render(view.style, view.width));
     if view.width.is_some_and(|width| !table.fits(width)) {
@@ -425,7 +488,7 @@ async fn execute(
       if as_json {
         json_output(&courses)?;
       } else if view.aligned {
-        print_table(&course_table(&courses), view, "没有符合条件的课程。");
+        print_list(course_table(&courses), view, "没有符合条件的课程。");
       } else {
         println!("课程 ID\t课程名称\t所属学期");
         for c in courses {
@@ -459,21 +522,14 @@ async fn execute(
   Ok(())
 }
 
-/// The first column of every REPL table: the row's operation code.
-fn code_column() -> Column {
-  Column::right("操作码")
-}
-
 fn course_table(courses: &[Value]) -> Table {
   let mut table = Table::new(&[
-    code_column(),
     Column::left("课程 ID").tone(Tone::Cyan),
     Column::flex("课程名称").tone(Tone::Blue),
     Column::flex("所属学期").tone(Tone::Magenta),
   ]);
-  for (i, c) in courses.iter().enumerate() {
+  for c in courses {
     table.push(vec![
-      Cell::new(i.to_string()),
       Cell::new(text(c, "id")),
       Cell::new(terminal_text(&text(c, "name"))),
       Cell::new(terminal_text(&model::semester_label(c))),
@@ -541,7 +597,7 @@ fn assignment_columns() -> Vec<Column> {
 }
 
 fn assignment_table(list: &[Value], by_course: bool, now: chrono::DateTime<chrono::Utc>) -> Table {
-  let mut columns = vec![code_column()];
+  let mut columns = Vec::new();
   if by_course {
     columns.extend([
       Column::left("课程 ID").tone(Tone::Cyan),
@@ -551,8 +607,8 @@ fn assignment_table(list: &[Value], by_course: bool, now: chrono::DateTime<chron
   columns.extend(assignment_columns());
   let mut table = Table::new(&columns);
   let mut course = None;
-  for (i, a) in list.iter().enumerate() {
-    let mut row = vec![Cell::new(i.to_string())];
+  for a in list {
+    let mut row = Vec::new();
     if by_course {
       // The list is grouped by course: show the course only when it changes.
       let id = text(a, "course_id");
@@ -696,9 +752,13 @@ fn labelled(
 fn assignment_detail(a: &Value, submitted: &Value, activity_id: u64, view: View) -> String {
   let style = view.style;
   let room = view.width.map_or(usize::MAX, |w| w.saturating_sub(1));
-  let (_, emphasis) = assignment_status(a, chrono::Utc::now());
   let mine = submission_facts(submitted);
   let is_submitted = !submitted["id"].is_null();
+  let emphasis = if is_submitted {
+    Emphasis::Green
+  } else {
+    assignment_status(a, chrono::Utc::now()).1
+  };
   let mut status = String::from(if is_submitted {
     "已提交"
   } else {
@@ -721,8 +781,18 @@ fn assignment_detail(a: &Value, submitted: &Value, activity_id: u64, view: View)
       _ => {}
     }
   }
-  let title = format!("{}  [{activity_id}]", terminal_text(&text(a, "title")));
-  let mut out = vec![truncate(&title, room)];
+  let title = terminal_text(&text(a, "title"));
+  let id = format!("[{activity_id}]");
+  let mut out = if title.width() + 2 + id.width() <= room {
+    vec![format!("{}  {}", style.bold(&title), style.bold_cyan(&id))]
+  } else {
+    let mut lines = wrap(&title, room)
+      .iter()
+      .map(|s| style.bold(s))
+      .collect::<Vec<_>>();
+    lines.push(style.bold_cyan(&id));
+    lines
+  };
   let head = [
     ("状态", status, emphasis),
     (
@@ -747,8 +817,7 @@ fn assignment_detail(a: &Value, submitted: &Value, activity_id: u64, view: View)
   out.push(String::new());
   out.push(style.bold("题目"));
   if description.is_empty() {
-    let note = format!("  {}", style.dim("（无文字说明，题目见附件）"));
-    out.push(truncate(&note, room));
+    out.push(style.dim(&truncate("  （无文字说明，题目见附件）", room)));
   } else {
     out.extend(description.iter().map(|line| format!("  {line}")));
   }
@@ -756,7 +825,7 @@ fn assignment_detail(a: &Value, submitted: &Value, activity_id: u64, view: View)
   out.push(String::new());
   out.push(style.bold("题目附件"));
   if attachments.is_empty() {
-    out.push(truncate(&format!("  {}", style.dim("无")), room));
+    out.push(style.dim(&truncate("  无", room)));
   } else {
     out.extend(attachments.iter().map(|(id, name, size)| {
       format!(
@@ -829,8 +898,9 @@ fn assignment_detail(a: &Value, submitted: &Value, activity_id: u64, view: View)
       labelled(&mut out, "教师评语", width, 2, &lines, room, style);
     }
   }
-  let hint = truncate(&format!("完整数据：show {activity_id} --json"), room);
-  out.push(style.dim(&hint));
+  let prefix = if view.number_rows { "" } else { "xjtulms " };
+  let hint = format!("完整数据：{prefix}show {activity_id} --json");
+  out.extend(wrap(&hint, room).iter().map(|s| style.dim(s)));
   let mut text = out.join("\n");
   text.push('\n');
   text
@@ -905,8 +975,8 @@ async fn assignments(
       if as_json {
         json_output(&list)?;
       } else if view.aligned {
-        print_table(
-          &assignment_table(&list, course_id.is_none(), chrono::Utc::now()),
+        print_list(
+          assignment_table(&list, course_id.is_none(), chrono::Utc::now()),
           view,
           if pending_only {
             "没有未完成的作业。"
@@ -957,17 +1027,11 @@ async fn assignments(
       }
     }
     AssignmentCommand::Show { activity_id } => {
-      let a = client.assignment(*activity_id).await?;
-      ensure!(a["type"] == "homework", "该活动不是作业");
-      ensure!(
-        a["submit_by_group"] != true,
-        "小组作业请在网页端查看提交记录（当前 CLI 只读取个人提交）"
-      );
-      let submitted = client.my_submission(*activity_id).await?;
+      let (a, submitted) = client.assignment_with_submission(*activity_id).await?;
       if as_json {
         json_output(&json!({"activity":a,"my_submission":submitted}))?;
       } else if view.aligned {
-        // The REPL shows labelled text; one-shot commands keep the JSON for scripts.
+        // Both terminal entry points use the same labelled detail view.
         print!("{}", assignment_detail(&a, &submitted, *activity_id, view));
       } else {
         let (_, emphasis) = assignment_status(&a, chrono::Utc::now());
@@ -1103,16 +1167,14 @@ async fn assignments(
 
 fn material_table(files: &[model::Material]) -> Table {
   let mut table = Table::new(&[
-    code_column(),
     Column::left("文件 ID").tone(Tone::Cyan),
-    Column::right("字节数"),
+    Column::right("大小"),
     Column::flex("文件名"),
   ]);
-  for (i, file) in files.iter().enumerate() {
+  for file in files {
     table.push(vec![
-      Cell::new(i.to_string()),
       Cell::new(file.id.to_string()),
-      Cell::new(file.size.to_string()),
+      Cell::new(human_bytes(file.size)),
       Cell::new(terminal_text(&file.name)),
     ]);
   }
@@ -1121,14 +1183,12 @@ fn material_table(files: &[model::Material]) -> Table {
 
 fn recording_table(activities: &[Value]) -> Table {
   let mut table = Table::new(&[
-    code_column(),
     Column::left("录像活动 ID").tone(Tone::Cyan),
     Column::left("开始时间（北京时间）").tone(Tone::Magenta),
     Column::flex("标题"),
   ]);
-  for (i, a) in activities.iter().enumerate() {
+  for a in activities {
     table.push(vec![
-      Cell::new(i.to_string()),
       Cell::new(text(a, "id")),
       Cell::new(model::beijing_time(&a["start_time"])),
       Cell::new(terminal_text(&text(a, "title"))),
@@ -1173,7 +1233,7 @@ async fn materials(
       if as_json {
         json_output(&list)?;
       } else if view.aligned {
-        print_table(&material_table(&list), view, "没有课件。");
+        print_list(material_table(&list), view, "没有课件。");
       } else {
         println!("文件 ID\t字节数\t文件名");
         for file in list {
@@ -1230,6 +1290,43 @@ async fn materials(
   Ok(())
 }
 
+fn source_table(sources: &[Value]) -> Table {
+  let mut table = Table::new(&[
+    Column::left("机位 ID").tone(Tone::Cyan),
+    Column::left("画面"),
+    Column::right("大小"),
+    Column::left("静音"),
+    Column::left("最佳音轨"),
+    Column::left("可下载"),
+  ]);
+  let flag = |v: &Value| match v.as_bool() {
+    Some(true) => "是",
+    Some(false) => "否",
+    None => "—",
+  };
+  for source in sources {
+    let track = match source["label"].as_str() {
+      Some("ENCODER") => "电脑/PPT",
+      Some("INSTRUCTOR") => "老师",
+      Some(other) => other,
+      None => "—",
+    };
+    table.push(vec![
+      Cell::new(terminal_text(&text(source, "id"))),
+      Cell::new(terminal_text(track)),
+      Cell::new(
+        source["size"]
+          .as_u64()
+          .map_or_else(|| "—".to_owned(), human_bytes),
+      ),
+      Cell::new(flag(&source["mute"])),
+      Cell::new(flag(&source["is_best_audio"])),
+      Cell::new(flag(&source["downloadable"])),
+    ]);
+  }
+  table
+}
+
 async fn recordings(
   client: &LmsClient,
   command: &RecordingCommand,
@@ -1249,7 +1346,7 @@ async fn recordings(
       if as_json {
         json_output(&list)?;
       } else if view.aligned {
-        print_table(&recording_table(&list), view, "没有录像。");
+        print_list(recording_table(&list), view, "没有录像。");
       } else {
         println!("录像活动 ID\t开始时间（北京时间）\t标题");
         for a in list {
@@ -1265,7 +1362,11 @@ async fn recordings(
     RecordingCommand::Sources { lesson_id } => {
       let list = client.recording_sources(*lesson_id).await?;
       let safe:Vec<_>=list.iter().map(|v|json!({"id":v["id"],"label":v["label"],"size":v["size"],"mute":v["mute"],"is_best_audio":v["is_best_audio"],"downloadable":v["download_url"].as_str().is_some_and(|s|!s.is_empty())})).collect();
-      json_output(&safe)?;
+      if as_json || !view.aligned {
+        json_output(&safe)?;
+      } else {
+        print_table(&source_table(&safe), view, "没有可用机位。");
+      }
     }
     RecordingCommand::Download {
       lesson_id,
@@ -1501,6 +1602,7 @@ mod tests {
       &submitted,
       1789493,
       View {
+        number_rows: true,
         aligned: true,
         style: Style::PLAIN,
         width,
@@ -1580,7 +1682,7 @@ mod tests {
     for line in text.lines() {
       assert!(line.width() <= 29, "{line} is {} columns", line.width());
     }
-    assert!(text.lines().next().unwrap().ends_with('…'));
+    assert!(text.lines().any(|line| line == "[1789493]"));
     // The problem statement is kept whole when its lines fit.
     assert!(text.contains("\n题目\n  第一题：说明 FAT 的结构。\n"));
   }
@@ -1702,8 +1804,10 @@ mod tests {
       column(lines[4], "第一章作业")
     );
     // Without course columns the first column is the assignment ID.
-    let single =
-      assignment_table(&list, false, utc("2026-11-26T08:00:00Z")).render(Style::PLAIN, None);
+    let mut single = assignment_table(&list, false, utc("2026-11-26T08:00:00Z"));
+    assert!(single.render(Style::PLAIN, None).starts_with("作业 ID"));
+    single.number_rows("操作码");
+    let single = single.render(Style::PLAIN, None);
     // The first column is the operation code: the row number of the list.
     assert!(
       single
