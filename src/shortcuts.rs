@@ -35,21 +35,10 @@ pub const GROUPS: &[(&str, &[Shortcut])] = &[
       entry(
         "c",
         &["courses"],
-        "[--search 关键词] [--all]",
-        "查询本学期进行中的课程",
+        "[课程ID|c0]",
+        "列课程，传课程查看未完成作业与课件",
       ),
-      entry(
-        "hw",
-        &["assignments", "list"],
-        "[课程ID | --all] [--include-submitted]",
-        "默认列出未提交作业",
-      ),
-      entry(
-        "show",
-        &["assignments", "show"],
-        "<作业ID>",
-        "查看题目、附件与评分",
-      ),
+      entry("hw", &["hw"], "[ID|c0|h0]", "列作业，传作业查看详情"),
       entry(
         "his",
         &["assignments", "history"],
@@ -68,21 +57,14 @@ pub const GROUPS: &[(&str, &[Shortcut])] = &[
   (
     "课件与录像",
     &[
-      entry("m", &["materials", "list"], "<课程ID>", "列出课件"),
+      entry("m", &["materials", "list"], "<课程ID|c0>", "列出课件"),
       entry(
-        "md",
-        &["materials", "download"],
-        "<课程ID> --id <文件ID>",
-        "下载课件，--all 下载整门课",
+        "v",
+        &["v"],
+        "<ID|c0|v0>",
+        "列课程录像，传录像查看详情和机位",
       ),
-      entry("v", &["recordings", "list"], "<课程ID>", "列出录像"),
-      entry("vs", &["recordings", "sources"], "<录像ID>", "查看可用机位"),
-      entry(
-        "vd",
-        &["recordings", "download"],
-        "<录像ID> [--track all]",
-        "下载录像，默认电脑/PPT 画面",
-      ),
+      entry("d", &["d"], "<目标> [选项]", "下载课件或录像，h d 查看用法"),
     ],
   ),
   (
@@ -99,7 +81,43 @@ pub fn entries() -> impl Iterator<Item = &'static Shortcut> {
   GROUPS.iter().flat_map(|(_, entries)| entries.iter())
 }
 
-pub fn parse(mut args: Vec<OsString>, width: Option<usize>) -> Result<Cli, clap::Error> {
+// Bind row references only to LMS identifiers, leaving filenames, comments and upload IDs literal.
+fn bind_ids(cmd: clap::Command, lists: Option<&xjtulms::codes::Shared>) -> clap::Command {
+  use xjtulms::codes::{self, Kind};
+  let cmd = cmd.mut_args(|arg| {
+    let name = arg.get_id().as_str();
+    let kind = match name {
+      "course_id" => Kind::Course,
+      "activity_id" => Kind::Homework,
+      "id" => Kind::Material,
+      "lesson_id" => Kind::Recording,
+      "target" => {
+        let lists = lists.cloned();
+        return arg.value_parser(move |s: &str| codes::parse(s, lists.as_ref()));
+      }
+      _ => return arg,
+    };
+    let lists = lists.cloned();
+    arg.value_parser(move |s: &str| {
+      let selection = codes::parse(s, lists.as_ref())?;
+      if selection.kind.is_some_and(|k| k != kind) {
+        return Err(format!(
+          "此处需要{}，请使用 {} 开头的操作码",
+          kind.label(),
+          kind.prefix()
+        ));
+      }
+      Ok(selection.id)
+    })
+  });
+  cmd.mut_subcommands(|sub| bind_ids(sub, lists))
+}
+
+pub fn parse(
+  mut args: Vec<OsString>,
+  width: Option<usize>,
+  lists: Option<&xjtulms::codes::Shared>,
+) -> Result<Cli, clap::Error> {
   // Only expand at the command position. Filenames, including non-UTF-8 ones, are opaque.
   let mut i = 0;
   while let Some(word) = args.get(i).and_then(|w| w.to_str()) {
@@ -116,7 +134,7 @@ pub fn parse(mut args: Vec<OsString>, width: Option<usize>) -> Result<Cli, clap:
   if let Some(entry) = args.get(i).and_then(|w| entries().find(|e| w == e.name)) {
     args.splice(i..=i, entry.path.iter().map(OsString::from));
   }
-  let mut cmd = Cli::command();
+  let mut cmd = bind_ids(Cli::command(), lists);
   if let Some(width) = width {
     cmd = cmd
       .term_width(width.saturating_sub(1).max(1))
@@ -124,7 +142,27 @@ pub fn parse(mut args: Vec<OsString>, width: Option<usize>) -> Result<Cli, clap:
   }
   let mut matches =
     cmd.try_get_matches_from(std::iter::once(OsString::from("xjtulms")).chain(args))?;
-  Cli::from_arg_matches_mut(&mut matches)
+  let mut leaf = &matches;
+  while let Some((_, sub)) = leaf.subcommand() {
+    leaf = sub;
+  }
+  let mut resolved = Vec::new();
+  for name in ["target", "course_id", "activity_id", "lesson_id", "id"] {
+    if let Ok(Some(mut raw)) = leaf.try_get_raw(name) {
+      if let Some(value) = raw
+        .next()
+        .and_then(|v| v.to_str())
+        .filter(|s| s.starts_with(char::is_alphabetic))
+      {
+        if let Ok(selection) = xjtulms::codes::parse(value, lists) {
+          resolved.push((value.to_owned(), selection.id));
+        }
+      }
+    }
+  }
+  let mut cli = Cli::from_arg_matches_mut(&mut matches)?;
+  cli.resolved_codes = resolved;
+  Ok(cli)
 }
 
 /// Clap aligns columns but can leave unbroken Chinese descriptions wider than the terminal.

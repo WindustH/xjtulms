@@ -4,7 +4,7 @@
 
 - 统一身份认证登录、会话保存、浏览器 Cookie 导入。
 - 查询课程、单门/所有课程的作业列表（默认只看未完成/未提交）、题目、真实截止时间、附件、个人提交历史、评分与教师评语。
-- 简单 REPL，使用 `c`、`hw`、`show`、`send`、`up`、`m`、`vd` 等短命令；列表带操作码（0、1、2…），之后的命令可直接写操作码代替长 ID；在终端里输出为按列高亮的对齐表格，表格随终端宽度自适应，不在终端里折行；`show`、`his` 显示为带标签的文本。
+- 交互终端可用 `c` 浏览课程、`hw` 浏览作业、`v` 浏览录像、`d` 下载。表格中的 `c0`、`h0`、`m0`、`v0` 可直接用于下一条命令。
 - 上传本地文件到个人资源库；通过本地文件或已上传文件 ID **正式提交个人普通作业**。
 - 下载单个课件或一门课的全部课件。
 - 查询并下载 RMS v5 课程录像，支持电脑/PPT、老师画面两种机位。
@@ -42,47 +42,33 @@ xjtulms repl
 ```bash
 xjtulms hw
 xjtulms help send
-xjtulms show 67890 --json
+xjtulms hw 67890 --json
 ```
 
-进入后，不需要每行写 `xjtulms` 或 `assignments`：
+在 REPL 中可以从课程一路查看作业、课件和录像。下例假设对应列表至少有一项。
 
 ```text
 lms> c
-lms> hw
-lms> hw --include-submitted
-lms> hw 12345
-lms> show 67890
-lms> send 67890 -f "实验 报告.pdf" --dry-run
-lms> h
-lms> q
-```
-
-上述 ID 为示例，使用列表里显示的真实 ID。`hw` 不需要课程 ID，默认只列本学期进行中课程里**未完成（未提交）**的作业；`hw --include-submitted` 同时列出已提交的；`hw --all` 恢复跨学期汇总。
-
-列表最左一列的**操作码**（0、1、2…）可以代替对应的 ID，省得抄长数字：
-
-```text
-lms> c
-lms> hw 0
-lms> show 0
-lms> his 0
-lms> send 0 -f "实验 报告.pdf" --dry-run
+lms> c c0
+lms> hw h0
+lms> d m0
+lms> v c0
+lms> v v0
+lms> d v0
 ```
 
 | 短命令 | 功能 |
 |---|---|
-| `c [--search 关键词] [--all]` | 默认本学期进行中的课程；`--all` 包含历史课程 |
-| `hw [课程ID 或 --all] [--include-submitted]` | 默认本学期进行中课程里未完成（未提交）的作业；`--include-submitted` 含已提交，`--all` 跨学期 |
-| `show 作业ID 或 操作码` | 作业题目、提交、评分与评语（终端里为带标签的文本） |
-| `his 作业ID 或 操作码` | 历次提交（终端里为表格，最新在前） |
-| `send 作业ID -f 文件` | 上传附件并正式提交；保留二次确认，可加 `--dry-run` |
-| `up 文件` | 只上传文件，不提交作业 |
-| `m 课程ID` | 课件列表 |
-| `md 课程ID --id 文件ID` / `md 课程ID --all` | 下载课件，支持 `-o 目录` |
-| `v 课程ID` | 录像列表 |
-| `vs 录像ID` | 查看录像机位 |
-| `vd 录像ID [--track all]` | 下载录像，支持 `-o 目录` |
+| `c [--search 关键词] [--all]` | 查询本学期课程，`--all` 包含历史课程 |
+| `c c0` 或 `c 课程ID` | 查看课程名称、学期、未完成作业和课件 |
+| `hw` / `hw c0` / `hw 课程ID` | 列出未提交作业，可加 `--include-submitted`；`hw --all` 跨学期 |
+| `hw h0` 或 `hw 作业ID` | 查看题目、附件、个人提交和评分 |
+| `his h0` / `send h0 -f 文件 --dry-run` | 查看历次提交 / 预览提交 |
+| `up 文件` | 上传到个人资源库 |
+| `m c0` | 列出课件 |
+| `v c0` 或 `v 课程ID` | 列出课程录像 |
+| `v v0` 或 `v 录像ID` | 查看录像标题、时间和可用机位 |
+| `d m0` / `d v0` / `d c0 --all` | 下载课件、录像或整门课的课件，支持 `-o 目录`，录像可选 `--track` |
 | `me` | 登录状态 |
 | `login [-u 学号]` / `logout` | 登录 / 删除本机会话 |
 | `h` / `help` / `?` | 短命令帮助；`h send` 等可查看完整选项 |
@@ -92,10 +78,10 @@ lms> send 0 -f "实验 报告.pdf" --dry-run
 - Ctrl-D 退出；输入命令时 Ctrl-C 清空当前行，网络操作时 Ctrl-C 取消当前操作并回到提示符。若提交被中断，应先核对服务端记录，不要直接重试。
 - 单条命令出错不会退出 REPL，也不会自动重试。仍可使用完整命令，如 `assignments list`。
 - 支持 `hw --json`、`--json hw`；也可以 `xjtulms --json repl` 让整个会话默认输出 JSON。通过 `--session-file` 指定的父会话配置会传入每条命令。
-- **操作码**：`c`、`hw`、`m`、`v` 的表格最左一列是 0、1、2…，每次查询后按新结果重新编号，之后的命令可以直接写它（每种编号第一次出现时会有一行暗色提示）：`hw`、`m`、`v` 的课程参数用最近一次 `c` 的编号；`show`、`his`、`send` 的作业参数用最近一次 `hw` 的编号；`md --id` 用最近一次 `m` 的课件编号（`md` 的课程参数仍用 `c` 的）；`vs`、`vd` 用最近一次 `v` 的录像编号。课程、作业、课件、录像四套编号互不影响。不到 1000 的数字一律按操作码解释（真实 ID 都远大于它），没有对应项时报错且不发请求；替换时在 stderr 显示一行暗色的 `操作码 0 → 作业 ID 1789493`。一次性命令始终使用真实 ID；REPL 内加 `--json` 时仍可使用当前会话的操作码。
+- 四类操作码分别从 `c0`、`h0`、`m0`、`v0` 开始，各自按最近一次同类列表重新编号。`c c0` 同时更新作业码和课件码。纯数字始终代表真实 ID，一次性命令使用真实 ID。对 `hw` 和 `v`，未在当前列表中识别的数字会先匹配所有已选课程，其他 ID 再按作业或录像查询。两类列表出现相同数字时用带前缀的操作码指定。
 - 输入 `h` 查看按课程与作业、课件与录像、账号分组的帮助。宽窗口下，命令、参数和说明按中文显示宽度对齐；窄窗口下，说明另起一行。用 `h send` 查看具体选项。编辑命令时，命令名为青色，选项为蓝色。
 - 在终端中，一次性命令和 REPL 都使用对齐表格。ID 为青色，课程名为蓝色，时间为品红色。未提交作业的截止时间已过时标红，三天内到期标黄，已提交标绿。表格较宽时会缩短长文本；在 52 列及以下且表格放不下时，每条记录改为按字段分行显示，保留完整 ID 和标题。`--json` 可查看完整字段。只有 REPL 表格带会话内可用的操作码。
-- `show` 按题目、附件、个人提交、评分和教师评语分块显示；`his` 按时间倒序显示历史；`vs` 显示机位、大小、静音及下载状态。重定向后，课程、作业、课件和录像列表使用制表符，`his`、`vs` 输出 JSON，`show` 输出文字和提交记录。脚本需要结构化数据时可显式传入 `--json`。
+- `hw 作业ID` 按题目、附件、个人提交、评分和教师评语分块显示；`his` 按时间倒序显示历史；`v 录像ID` 显示机位、大小、静音及下载状态。重定向后，课程、作业、课件和录像列表使用制表符，`his` 输出 JSON，`hw 作业ID` 输出文字和提交记录。脚本需要结构化数据时可显式传入 `--json`。
 - `NO_COLOR=1` 和 `TERM=dumb` 关闭高亮。管道默认使用纯文本；可用 `CLICOLOR_FORCE=1` 强制使用终端布局，`COLUMNS` 可在没有终端尺寸时指定列数。
 - 文件路径或说明包含空格时必须加引号。这里**不是系统 shell**：不执行外部程序，不展开 `~`、`$变量`、管道或重定向；请使用相对路径或完整绝对路径。
 - REPL 中 `login` 仍隐藏输入密码，不支持 `login --password-stdin`，避免它吞掉后续命令。
@@ -169,15 +155,15 @@ HW_ID=67890
 
 xjtulms assignments list "$COURSE_ID"
 xjtulms assignments list "$COURSE_ID" --include-submitted
-xjtulms assignments show "$HW_ID"
-xjtulms --json assignments show "$HW_ID" > homework.json
+xjtulms hw "$HW_ID"
+xjtulms --json hw "$HW_ID" > homework.json
 xjtulms assignments history "$HW_ID"
 ```
 
 - 课程 ID 可省略：默认先用 `/api/semesters` 的 `is_active` 匹配课程学期 ID，再用北京时间的开课/结课日期筛选（首尾日期均包含，未设结课日期不单独排除课程）。学校未标记当前学期时提示使用 `--all`，不根据月份或最新课程猜测。`courses --all`、`assignments list --all` 均包含历史、未开课及已结课课程。全课程输出增加课程 ID/课程名称列；JSON 仍为数组，各条目补充 `course_id`、`course_name`。传入课程 ID 的原用法和 JSON 格式保持兼容。
 - 当前学期和课程列表并行读取。每门课自动翻页，全课程查询最多同时访问 4 门课程，任一课程读取完毕即可开始下一门，结果按课程列表顺序分组。REPL 在同一账号和会话文件下复用 HTTP 连接，每次查询都读取服务端数据。查看个人作业详情时，截止时间和提交记录也会并行读取。若任何课程请求失败，明确报告该课程并非零退出，不把不完整结果冒充“所有作业”。
 - 作业列表默认只列**未完成（未提交）**的作业，按 `submitted != true` 判断，`--json` 同样默认过滤；`--include-submitted` 同时列出已提交的，`--pending` 与默认相同（保留兼容）。未提交不保证仍在允许提交的时间范围内。
-- `show` 包括题目、题目附件、个人最新提交、附件、分数及教师评语；尚无提交时为 `null` 或上游的空结构。终端默认显示带标签的文本，`--json` 输出完整 JSON。
+- `hw 作业ID` 包括题目、题目附件、个人最新提交、附件、分数及教师评语；尚无提交时为 `null` 或上游的空结构。终端默认显示带标签的文本，`--json` 输出完整 JSON。
 - `history --json` 保留服务端的提交历史结构。
 - 截止时间优先使用作业列表的 `deadline`，而不是简单把详情的 `end_time` 当成截止时间。部分课程的二者不同。
 - 人类可读的时间转换为 **北京时间 UTC+8**；`--json` 中保留服务端原始时间。
@@ -214,7 +200,7 @@ xjtulms assignments submit "$HW_ID" --comment-file ./说明.html --dry-run
 
 程序会检查空作业、本地文件、是否开始/截止、提交次数和作业类型。当前主动拒绝小组作业、多选/特殊作业、补交等特殊流程；这些操作请用网页完成，以免影响组员或误用规则。服务端权限检查仍是最终依据。
 
-**上传/提交不会自动重试。** 如果网络在 POST 后中断，可能服务器已经处理。先检查 `assignments show/history` 或网页，避免重复提交。若上传成功、提交失败，文件可能仍在个人资源库；日志会显示已完成的 upload ID，可以核对后用 `--upload-id` 复用。程序不会擅自删除资源。
+**上传/提交不会自动重试。** 如果网络在 POST 后中断，可能服务器已经处理。先用 `hw 作业ID` 或 `his 作业ID` 检查 或网页，避免重复提交。若上传成功、提交失败，文件可能仍在个人资源库；日志会显示已完成的 upload ID，可以核对后用 `--upload-id` 复用。程序不会擅自删除资源。
 
 ## 下载课件
 
@@ -222,11 +208,11 @@ xjtulms assignments submit "$HW_ID" --comment-file ./说明.html --dry-run
 xjtulms materials list "$COURSE_ID"
 
 # --id 是文件 upload ID，不是活动 ID
-xjtulms materials download "$COURSE_ID" --id 11111 -o ./downloads
-xjtulms materials download "$COURSE_ID" --all -o ./downloads
+xjtulms d "$COURSE_ID" --id 11111 -o ./downloads
+xjtulms d "$COURSE_ID" --all -o ./downloads
 ```
 
-文件保存到 `<output>/<课程ID>/<文件ID>-<安全文件名>`，避免同名课件互相覆盖。
+也可直接运行 `xjtulms d 文件ID`。已知课程时，文件保存到 `<output>/<课程ID>/<文件ID>-<安全文件名>`，避免同名课件互相覆盖。直接传文件 ID 时，若文件信息没有课程 ID，则保存到输出目录下。文件和录像的数字 ID 重合时，用 `d 课程ID --id 文件ID` 或 `d 录像ID --track encoder` 明确选择。
 
 - 通过服务器返回的下载地址下载原文件；若服务端拒绝，报错，不做权限绕过。
 - 默认遇到已有文件报错，使用 `--overwrite` 才覆盖。
@@ -240,15 +226,15 @@ xjtulms recordings list "$COURSE_ID"
 
 # LESSON_ID 使用上一步的“录像活动 ID”，不是直播 ID / 课程 ID
 LESSON_ID=33333
-xjtulms recordings sources "$LESSON_ID"
+xjtulms v "$LESSON_ID"
 
 # 默认 encoder：电脑/PPT 画面，通常是更合适的音轨
-xjtulms recordings download "$LESSON_ID" -o ./recordings
-xjtulms recordings download "$LESSON_ID" --track instructor -o ./recordings
-xjtulms recordings download "$LESSON_ID" --track all -o ./recordings
+xjtulms d "$LESSON_ID" -o ./recordings
+xjtulms d "$LESSON_ID" --track instructor -o ./recordings
+xjtulms d "$LESSON_ID" --track all -o ./recordings
 ```
 
-`recordings sources` 输出机位、大小、是否静音、最佳音轨标记及是否可下载，不输出临时 JWT 或签名下载 URL。老师画面可能被标记 `mute`，请先查看可用机位信息。
+`v 录像ID` 显示录像详情，并列出机位、大小、是否静音、最佳音轨标记及是否可下载，不输出临时 JWT 或签名下载 URL。老师画面可能被标记 `mute`，请先查看可用机位信息。
 
 每节录像单独保存到 `<output>/<录像活动ID>/`。只使用 RMS 提供的 MP4 下载地址，不会把 m3u8 播放列表误存为 MP4，也不实现 DRM 解密。
 
@@ -272,7 +258,7 @@ cargo test --locked
 | RMS 录像 | 实际完成令牌交换、机位查询，读取 64 KiB 视频片段验证 MP4 文件头；未为测试下载整节大录像 |
 | 上传、正式提交 | 按网站实际前端协议实现，并用本地 mock 验证；**未向真实账号上传测试垃圾文件、未提交真实作业** |
 | `--dry-run` | 真实站点只读验证；另有 mock 测试保证只产生 GET 请求 |
-| 离线自动化 | 覆盖学期匹配、课程日期边界、跨课程汇总与筛选、默认只列未完成作业与 `--include-submitted`、对齐表格、按终端宽度截断、高亮开关与列底色、`show`/`his` 文本折行、操作码解析、REPL 短命令/错误恢复/引号、分页、RSA、会话权限、提交载荷、S3/本地上传、下载完整性、防覆盖等 |
+| 离线自动化 | 覆盖学期匹配、课程日期边界、跨课程汇总与筛选、默认只列未完成作业与 `--include-submitted`、对齐表格、按终端宽度截断、高亮开关与列底色、`hw`/`his` 文本折行、操作码解析、REPL 短命令/错误恢复/引号、分页、RSA、会话权限、提交载荷、S3/本地上传、下载完整性、防覆盖等 |
 
 边界：支持普通个人附件/文字作业，不支持在线测验作答、草稿编辑、小组提交及特殊补交流程。上传支持本地 multipart 和 S3/WRPC，遇到七牛或 CC 专用上传协议会明确报错。录像支持当前 RMS v5 MP4。未实现 WebVPN URL 改写，校外不能直连时需先使用学校支持的网络接入方式。
 

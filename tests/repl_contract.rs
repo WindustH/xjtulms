@@ -39,7 +39,7 @@ fn short_help_and_eof_work_without_a_session() {
   assert!(out.stdout.is_empty());
   let help = String::from_utf8_lossy(&out.stderr);
   assert!(help.contains("send"));
-  assert!(help.contains("[COURSE_ID]"));
+  assert!(help.contains("[TARGET]"));
 }
 
 #[test]
@@ -49,18 +49,18 @@ fn errors_do_not_prevent_later_commands_and_quit_stops_input() {
   let errors = String::from_utf8_lossy(&out.stderr);
   assert!(errors.contains("bad-command"));
   assert!(errors.contains("未登录"));
-  assert!(errors.contains("[COURSE_ID]"));
+  assert!(errors.contains("[TARGET]"));
   assert!(!errors.contains("NEVER_EXECUTED"));
   assert!(out.stdout.is_empty());
 }
 
 #[test]
 fn an_operation_code_without_a_list_is_rejected_before_any_request() {
-  let out = repl("show 0\nq\n");
+  let out = repl("hw h0\nq\n");
   let errors = String::from_utf8_lossy(&out.stderr);
   // A failed command still fails a piped REPL at the end.
   assert!(!out.status.success());
-  assert!(errors.contains("操作码 0 还没有对应的作业 ID：先运行 hw"));
+  assert!(errors.contains("操作码 h0 没有对应的作业 ID"));
   assert!(
     !errors.contains("未登录"),
     "no request is made for a bad code"

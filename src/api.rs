@@ -306,6 +306,16 @@ impl LmsClient {
     bail!("分页超过安全上限，拒绝返回不完整列表")
   }
 
+  /// File IDs and activity IDs are independent. Only a missing activity is a lookup miss.
+  pub async fn optional_activity(&self, id: u64) -> Result<Option<Value>> {
+    let path = format!("/api/activities/{id}");
+    let response = send(self.request(reqwest::Method::GET, &path)?).await?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+      return Ok(None);
+    }
+    Ok(Some(json_response(response).await?))
+  }
+
   pub async fn activity(&self, id: u64) -> Result<Value> {
     self.get(&format!("/api/activities/{id}")).await
   }

@@ -13,7 +13,7 @@ use unicode_width::UnicodeWidthStr;
 use xjtulms::{
   api::LmsClient,
   auth,
-  codes::{self, Kind},
+  codes::{self, Kind, Selection},
   download::{download, safe_filename},
   model::{self, terminal_text, text},
   session::{self, Session},
@@ -48,6 +48,8 @@ struct Cli {
   /// 操作码（由 REPL 设置）：最近一次查询结果的行号，可代替对应的 ID
   #[arg(skip)]
   codes: codes::Shared,
+  #[arg(skip)]
+  resolved_codes: Vec<(String, u64)>,
   #[command(subcommand)]
   command: Command,
 }
@@ -72,14 +74,61 @@ enum Command {
   Status,
   /// 删除本机保存的 LMS 会话，不注销浏览器/其他设备
   Logout,
-  /// 默认列出本学期正在进行的课程，可按名称筛选
+  /// 列出课程；传课程 ID 可查看未完成作业和课件
   Courses {
+    /// 课程 ID 或操作码 c0
+    #[arg(conflicts_with_all = ["all", "search"])]
+    course_id: Option<u64>,
     /// 显示所有已选课程，包括历史、未开始及已结束的课程
     #[arg(long)]
     all: bool,
     /// 按课程名称搜索
     #[arg(short, long)]
     search: Option<String>,
+  },
+  /// 列未完成作业；课程 ID 或 c0 查该课，作业 ID 或 h0 查题目和提交
+  Hw {
+    target: Option<Selection>,
+    /// 包含历史课程
+    #[arg(long, conflicts_with = "target")]
+    all: bool,
+    /// 同时列出已提交作业
+    #[arg(long)]
+    include_submitted: bool,
+    /// 只列未提交作业（默认）
+    #[arg(long, overrides_with = "include_submitted")]
+    pending: bool,
+  },
+  /// 课程 ID 或 c0 列录像，录像活动 ID 或 v0 查看详情和机位
+  V { target: Selection },
+  /// 下载课件或录像
+  #[command(after_help = "示例
+  xjtulms d 33608 --id 8916062
+  xjtulms d 33608 --all
+  xjtulms d 1823735 --track instructor
+
+REPL
+  d m0
+  d v0
+  d c0 --all")]
+  D {
+    /// 文件 ID、录像 ID、m0 或 v0；下载指定课程的课件时传课程 ID 或 c0
+    target: Selection,
+    /// 指定该课程的文件 ID 或课件码
+    #[arg(long, conflicts_with_all = ["all", "track"])]
+    id: Option<u64>,
+    /// 下载该课程的所有课件
+    #[arg(long, conflicts_with = "track")]
+    all: bool,
+    /// 录像机位，默认电脑/PPT 画面
+    #[arg(long, value_enum)]
+    track: Option<Track>,
+    /// 下载目录
+    #[arg(short, long, default_value = "downloads")]
+    output: PathBuf,
+    /// 覆盖已存在的文件
+    #[arg(long)]
+    overwrite: bool,
   },
   /// 作业列表、详情、历史记录和正式提交
   #[command(alias = "homework")]
@@ -212,8 +261,8 @@ enum RecordingCommand {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
   let width = repl::output_columns();
-  let mut cli =
-    shortcuts::parse(std::env::args_os().skip(1).collect(), width).unwrap_or_else(|e| {
+  let mut cli = shortcuts::parse(std::env::args_os().skip(1).collect(), width, None)
+    .unwrap_or_else(|e| {
       if e.use_stderr() {
         e.exit();
       }
@@ -326,6 +375,7 @@ async fn run(cli: Cli, connection: &mut Option<Connection>) -> Result<()> {
       client.user_id = profile["id"].as_u64().context("用户 ID 缺失")?;
       client.snapshot()?.save(&session_path)?;
       *connection = None;
+      *codes::lock(&cli.codes) = Default::default();
       show_profile(&profile, cli.json, cli.view)?;
       if !cli.json {
         eprintln!("会话已保存：{}（不保存密码）", session_path.display());
@@ -334,6 +384,7 @@ async fn run(cli: Cli, connection: &mut Option<Connection>) -> Result<()> {
     }
     Command::Logout => {
       *connection = None;
+      *codes::lock(&cli.codes) = Default::default();
       match std::fs::remove_file(&session_path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -350,6 +401,15 @@ async fn run(cli: Cli, connection: &mut Option<Connection>) -> Result<()> {
     _ => {}
   }
   let saved = Session::load(&session_path)?;
+  if codes::lock(&cli.codes).enter_session(&session_path, saved.user_id) {
+    ensure!(
+      cli.resolved_codes.is_empty(),
+      "账号或会话文件已经变更，请重新列出资源后再用操作码"
+    );
+  }
+  for (code, id) in &cli.resolved_codes {
+    eprintln!("{}", cli.view.style.dim(&format!("操作码 {code} → {id}")));
+  }
   // Reload the small session file to notice account changes made by another process.
   if connection
     .as_ref()
@@ -427,9 +487,9 @@ fn note(parts: &[&str], style: Style, width: Option<usize>) -> String {
 }
 
 /// Print a table, or a dim note when there is nothing to list.
-fn print_list(mut table: Table, view: View, empty: &str) {
+fn print_list(mut table: Table, kind: Kind, view: View, empty: &str) {
   if view.number_rows {
-    table.number_rows("操作码");
+    table.number_rows("操作码", kind.prefix());
   }
   print_table(&table, view, empty);
 }
@@ -457,9 +517,12 @@ fn print_table(table: &Table, view: View, empty: &str) {
   }
 }
 
-/// IDs of a list in display order; the REPL numbers them 0, 1, 2, … as operation codes.
-fn ids_of(list: &[Value]) -> Vec<u64> {
-  list.iter().filter_map(|v| v["id"].as_u64()).collect()
+/// Preserve table row positions when building operation codes.
+fn ids_of(list: &[Value]) -> Result<Vec<u64>> {
+  list
+    .iter()
+    .map(|v| v["id"].as_u64().context("列表条目缺少 ID，无法编号"))
+    .collect()
 }
 
 fn remember(codes: &codes::Shared, kind: Kind, ids: Vec<u64>) {
@@ -475,7 +538,15 @@ async fn execute(
 ) -> Result<()> {
   match command {
     Command::Status => show_profile(&client.profile().await?, as_json, view)?,
-    Command::Courses { search, all } => {
+    Command::Courses {
+      course_id: Some(id),
+      ..
+    } => course_overview(client, *id, codes, as_json, view).await?,
+    Command::Courses {
+      course_id: None,
+      search,
+      all,
+    } => {
       let mut courses = client.selected_courses(*all).await?;
       if let Some(query) = search {
         courses.retain(|c| {
@@ -484,11 +555,16 @@ async fn execute(
             .contains(&query.to_lowercase())
         });
       }
-      remember(codes, Kind::Course, ids_of(&courses));
+      remember(codes, Kind::Course, ids_of(&courses)?);
       if as_json {
         json_output(&courses)?;
       } else if view.aligned {
-        print_list(course_table(&courses), view, "没有符合条件的课程。");
+        print_list(
+          course_table(&courses),
+          Kind::Course,
+          view,
+          "没有符合条件的课程。",
+        );
       } else {
         println!("课程 ID\t课程名称\t所属学期");
         for c in courses {
@@ -498,6 +574,147 @@ async fn execute(
             terminal_text(&text(&c, "name")),
             terminal_text(&model::semester_label(&c))
           );
+        }
+      }
+    }
+    Command::Hw {
+      target,
+      all,
+      include_submitted,
+      pending,
+    } => {
+      let course_id = if let Some(target) = target {
+        if target_kind(client, *target, Kind::Homework, codes).await? == Kind::Homework {
+          ensure!(!include_submitted && !pending, "作业详情不接受列表筛选选项");
+          return assignments(
+            client,
+            &AssignmentCommand::Show {
+              activity_id: target.id,
+            },
+            codes,
+            as_json,
+            view,
+          )
+          .await;
+        }
+        Some(target.id)
+      } else {
+        None
+      };
+      assignments(
+        client,
+        &AssignmentCommand::List {
+          course_id,
+          all: *all,
+          include_submitted: *include_submitted,
+          pending: *pending,
+        },
+        codes,
+        as_json,
+        view,
+      )
+      .await?;
+    }
+    Command::V { target } => {
+      if target_kind(client, *target, Kind::Recording, codes).await? == Kind::Course {
+        recordings(
+          client,
+          &RecordingCommand::List {
+            course_id: target.id,
+          },
+          codes,
+          as_json,
+          view,
+        )
+        .await?;
+      } else {
+        recording_detail(client, target.id, as_json, view).await?;
+      }
+    }
+    Command::D {
+      target,
+      id,
+      all,
+      track,
+      output,
+      overwrite,
+    } => {
+      let known_course = codes::lock(codes).material_course(target.id);
+      let course_files = if *all || id.is_some() {
+        ensure!(
+          target.kind.is_none_or(|k| k == Kind::Course),
+          "--all 和 --id 需要课程 ID 或 c 操作码"
+        );
+        Some((target.id, *id))
+      } else if target.kind == Some(Kind::Material)
+        || (target.kind.is_none() && known_course.is_some() && track.is_none())
+      {
+        ensure!(track.is_none(), "--track 只适用于录像");
+        ensure!(
+          target.kind.is_some() || !codes::lock(codes).contains(Kind::Recording, target.id),
+          "课件和录像列表中都有此 ID，请使用 m 或 v 操作码"
+        );
+        Some((
+          known_course.context("请先列出课件，或使用 d 课程ID --id 文件ID")?,
+          Some(target.id),
+        ))
+      } else {
+        None
+      };
+      if let Some((course_id, id)) = course_files {
+        download_course_materials(client, course_id, id, output, *overwrite, as_json, view).await?;
+      } else if target.kind == Some(Kind::Recording) || track.is_some() {
+        ensure!(
+          target.kind.is_none_or(|k| k == Kind::Recording),
+          "--track 需要录像 ID 或 v 操作码"
+        );
+        recordings(
+          client,
+          &RecordingCommand::Download {
+            lesson_id: target.id,
+            track: track.unwrap_or(Track::Encoder),
+            output: output.clone(),
+            overwrite: *overwrite,
+          },
+          codes,
+          as_json,
+          view,
+        )
+        .await?;
+      } else {
+        ensure!(target.kind.is_none(), "请使用 d m0、d v0 或 d c0 --all");
+        let id = target.id;
+        if let Some(activity) = client
+          .optional_activity(id)
+          .await?
+          .filter(|a| a["type"] == "lesson")
+        {
+          download_recording(
+            client,
+            &activity,
+            Track::Encoder,
+            output,
+            *overwrite,
+            as_json,
+            view,
+          )
+          .await?;
+        } else {
+          let file = client.get(&format!("/api/uploads/{id}")).await?;
+          ensure!(file["id"].as_u64() == Some(id), "文件 ID 与目标不符");
+          let name = file["name"].as_str().context("文件缺少名称")?;
+          let directory = file["course_id"]
+            .as_u64()
+            .map_or_else(|| output.clone(), |course| output.join(course.to_string()));
+          download_materials(
+            client,
+            [(id, name.to_owned())],
+            &directory,
+            *overwrite,
+            as_json,
+            view,
+          )
+          .await?;
         }
       }
     }
@@ -519,6 +736,91 @@ async fn execute(
     Command::Recordings { command } => recordings(client, command, codes, as_json, view).await?,
     Command::Login { .. } | Command::Logout | Command::Repl => unreachable!(),
   }
+  Ok(())
+}
+
+/// Course IDs and activity IDs belong to independent namespaces. Use observed rows,
+/// then the user's full course list, including historical courses, for an untyped ID.
+async fn target_kind(
+  client: &LmsClient,
+  target: Selection,
+  activity: Kind,
+  codes: &codes::Shared,
+) -> Result<Kind> {
+  if let Some(kind) = target.kind {
+    ensure!(
+      kind == Kind::Course || kind == activity,
+      "需要课程 ID 或{}，可使用 c0 或 {}0",
+      activity.label(),
+      activity.prefix()
+    );
+    return Ok(kind);
+  }
+  {
+    let known = codes::lock(codes);
+    let course = known.contains(Kind::Course, target.id);
+    let item = known.contains(activity, target.id);
+    ensure!(
+      !(course && item),
+      "两类列表中都有 ID {}，请使用带前缀的操作码",
+      target.id
+    );
+    if course {
+      return Ok(Kind::Course);
+    }
+    if item {
+      return Ok(activity);
+    }
+  }
+  let courses = client.courses().await?;
+  Ok(
+    if courses.iter().any(|c| c["id"].as_u64() == Some(target.id)) {
+      Kind::Course
+    } else {
+      activity
+    },
+  )
+}
+
+async fn course_overview(
+  client: &LmsClient,
+  id: u64,
+  codes: &codes::Shared,
+  as_json: bool,
+  view: View,
+) -> Result<()> {
+  let (courses, (pending, _), activities) = tokio::try_join!(
+    client.courses(),
+    assignment_list(client, Some(id), true, false),
+    client.activities(id)
+  )?;
+  let course = courses
+    .iter()
+    .find(|c| c["id"].as_u64() == Some(id))
+    .context("已选课程中没有这个课程 ID")?;
+  let files = model::materials(&activities);
+  {
+    let mut lists = codes::lock(codes);
+    lists.set(Kind::Homework, ids_of(&pending)?);
+    lists.set_materials(id, files.iter().map(|f| f.id).collect());
+  }
+  if as_json {
+    return json_output(&json!({"course":course,"assignments":pending,"materials":files}));
+  }
+  println!(
+    "{}  [{id}]  {}",
+    view.style.bold_blue(&terminal_text(&text(course, "name"))),
+    terminal_text(&model::semester_label(course))
+  );
+  println!("\n{}", view.style.bold("未完成作业"));
+  print_list(
+    assignment_table(&pending, false, chrono::Utc::now()),
+    Kind::Homework,
+    view,
+    "没有未完成的作业。",
+  );
+  println!("\n{}", view.style.bold("课件"));
+  print_list(material_table(&files), Kind::Material, view, "没有课件。");
   Ok(())
 }
 
@@ -899,7 +1201,7 @@ fn assignment_detail(a: &Value, submitted: &Value, activity_id: u64, view: View)
     }
   }
   let prefix = if view.number_rows { "" } else { "xjtulms " };
-  let hint = format!("完整数据：{prefix}show {activity_id} --json");
+  let hint = format!("完整数据：{prefix}hw {activity_id} --json");
   out.extend(wrap(&hint, room).iter().map(|s| style.dim(s)));
   let mut text = out.join("\n");
   text.push('\n');
@@ -971,12 +1273,13 @@ async fn assignments(
       // Unfinished (unsubmitted) homework is the default; `--pending` is kept for older scripts.
       let pending_only = !*include_submitted || *pending;
       let (list, hidden) = assignment_list(client, *course_id, pending_only, *all).await?;
-      remember(codes, Kind::Homework, ids_of(&list));
+      remember(codes, Kind::Homework, ids_of(&list)?);
       if as_json {
         json_output(&list)?;
       } else if view.aligned {
         print_list(
           assignment_table(&list, course_id.is_none(), chrono::Utc::now()),
+          Kind::Homework,
           view,
           if pending_only {
             "没有未完成的作业。"
@@ -1141,10 +1444,9 @@ async fn assignments(
         ids.push(id);
       }
       let payload = Submission::new(comment, ids);
-      let receipt = client
-        .submit(*activity_id, &payload)
-        .await
-        .context("正式提交未能确认成功；请先查看 assignments show/history 或网站，避免重复提交")?;
+      let receipt = client.submit(*activity_id, &payload).await.context(
+        "正式提交未能确认成功；请先用 hw 或 his 查看提交记录，或在网站核对，避免重复提交",
+      )?;
       if as_json {
         json_output(&receipt)?;
       } else {
@@ -1155,9 +1457,9 @@ async fn assignments(
         );
         println!(
           "{}",
-          view.style.dim(&format!(
-            "可运行 xjtulms assignments show {activity_id} 核对。"
-          ))
+          view
+            .style
+            .dim(&format!("可运行 xjtulms hw {activity_id} 核对。"))
         );
       }
     }
@@ -1219,21 +1521,15 @@ async fn materials(
   as_json: bool,
   view: View,
 ) -> Result<()> {
-  let course = match command {
-    MaterialCommand::List { course_id } | MaterialCommand::Download { course_id, .. } => *course_id,
-  };
-  let mut list = model::materials(&client.activities(course).await?);
   match command {
-    MaterialCommand::List { .. } => {
-      remember(
-        codes,
-        Kind::Material,
-        list.iter().map(|file| file.id).collect(),
-      );
+    MaterialCommand::List { course_id } => {
+      let course = *course_id;
+      let list = model::materials(&client.activities(course).await?);
+      codes::lock(codes).set_materials(course, list.iter().map(|file| file.id).collect());
       if as_json {
         json_output(&list)?;
       } else if view.aligned {
-        print_list(material_table(&list), view, "没有课件。");
+        print_list(material_table(&list), Kind::Material, view, "没有课件。");
       } else {
         println!("文件 ID\t字节数\t文件名");
         for file in list {
@@ -1242,51 +1538,81 @@ async fn materials(
       }
     }
     MaterialCommand::Download {
+      course_id,
       id,
       output,
       overwrite,
       ..
     } => {
-      if let Some(id) = id {
-        list.retain(|f| f.id == *id);
-      }
-      ensure!(!list.is_empty(), "未找到课件，请先运行 materials list");
-      let mut results = Vec::new();
-      let mut failed = Vec::new();
-      for file in list {
-        let path = output.join(course.to_string()).join(format!(
-          "{}-{}",
-          file.id,
-          safe_filename(&file.name)
-        ));
-        let result = async {
-          ensure!(
-            *overwrite || !path.try_exists()?,
-            "文件已存在，使用 --overwrite 覆盖"
-          );
-          let url = client.file_url(file.id).await?;
-          download(&client.http, url, &path, *overwrite, as_json).await
-        }
-        .await;
-        match result {
-          Ok(d) => {
-            if !as_json {
-              println!("{}：{}", view.style.green("已下载"), d.path.display());
-            }
-            results.push(d);
-          }
-          Err(e) => {
-            eprintln!("课件 {} 下载失败：{e:#}", file.id);
-            failed.push(json!({"id":file.id,"error":format!("{e:#}")}));
-          }
-        }
-      }
-      if as_json {
-        json_output(&json!({"downloaded":results,"failed":failed}))?;
-      }
-      ensure!(failed.is_empty(), "{} 个课件未下载成功", failed.len());
+      download_course_materials(client, *course_id, *id, output, *overwrite, as_json, view).await?;
     }
   }
+  Ok(())
+}
+
+async fn download_course_materials(
+  client: &LmsClient,
+  course_id: u64,
+  id: Option<u64>,
+  output: &Path,
+  overwrite: bool,
+  as_json: bool,
+  view: View,
+) -> Result<()> {
+  let mut files = model::materials(&client.activities(course_id).await?);
+  if let Some(id) = id {
+    files.retain(|file| file.id == id);
+  }
+  ensure!(!files.is_empty(), "未找到课件，请先运行 m 课程ID");
+  download_materials(
+    client,
+    files.into_iter().map(|f| (f.id, f.name)),
+    &output.join(course_id.to_string()),
+    overwrite,
+    as_json,
+    view,
+  )
+  .await
+}
+
+async fn download_materials(
+  client: &LmsClient,
+  files: impl IntoIterator<Item = (u64, String)>,
+  directory: &Path,
+  overwrite: bool,
+  as_json: bool,
+  view: View,
+) -> Result<()> {
+  let mut results = Vec::new();
+  let mut failed = Vec::new();
+  for (id, name) in files {
+    let path = directory.join(format!("{id}-{}", safe_filename(&name)));
+    let result = async {
+      ensure!(
+        overwrite || !path.try_exists()?,
+        "文件已存在，使用 --overwrite 覆盖"
+      );
+      let url = client.file_url(id).await?;
+      download(&client.http, url, &path, overwrite, as_json).await
+    }
+    .await;
+    match result {
+      Ok(d) => {
+        if !as_json {
+          println!("{}：{}", view.style.green("已下载"), d.path.display());
+        }
+        results.push(d);
+      }
+      Err(e) => {
+        eprintln!("课件 {} 下载失败：{e:#}", id);
+        failed.push(json!({"id":id,"error":format!("{e:#}")}));
+      }
+    }
+  }
+  if as_json {
+    json_output(&json!({"downloaded":results,"failed":failed}))?;
+  }
+  ensure!(failed.is_empty(), "{} 个课件未下载成功", failed.len());
   Ok(())
 }
 
@@ -1327,6 +1653,38 @@ fn source_table(sources: &[Value]) -> Table {
   table
 }
 
+async fn safe_sources(client: &LmsClient, id: u64) -> Result<Vec<Value>> {
+  Ok(client.recording_sources(id).await?.iter().map(|v| json!({
+    "id":v["id"], "label":v["label"], "size":v["size"], "mute":v["mute"],
+    "is_best_audio":v["is_best_audio"], "downloadable":v["download_url"].as_str().is_some_and(|s| !s.is_empty())
+  })).collect())
+}
+
+async fn recording_detail(client: &LmsClient, id: u64, as_json: bool, view: View) -> Result<()> {
+  let a = client.activity(id).await?;
+  ensure!(
+    a["type"] == "lesson",
+    "该活动不是课程录像，请使用 v 列表中的录像 ID"
+  );
+  let sources = safe_sources(client, id).await?;
+  let activity = json!({"id": id, "course_id": a["course_id"], "title":a["title"], "start_time":a["start_time"], "end_time":a["end_time"]});
+  if as_json {
+    return json_output(&json!({"activity":activity, "sources":sources}));
+  }
+  println!(
+    "{}  [{id}]",
+    view.style.bold(&terminal_text(&text(&a, "title")))
+  );
+  println!("课程 ID  {}", text(&a, "course_id"));
+  println!(
+    "开始  {}\n结束  {}",
+    model::beijing_time(&a["start_time"]),
+    model::beijing_time(&a["end_time"])
+  );
+  print_table(&source_table(&sources), view, "没有可用机位。");
+  Ok(())
+}
+
 async fn recordings(
   client: &LmsClient,
   command: &RecordingCommand,
@@ -1342,11 +1700,11 @@ async fn recordings(
         .into_iter()
         .filter(|a| a["type"] == "lesson")
         .collect();
-      remember(codes, Kind::Recording, ids_of(&list));
+      remember(codes, Kind::Recording, ids_of(&list)?);
       if as_json {
         json_output(&list)?;
       } else if view.aligned {
-        print_list(recording_table(&list), view, "没有录像。");
+        print_list(recording_table(&list), Kind::Recording, view, "没有录像。");
       } else {
         println!("录像活动 ID\t开始时间（北京时间）\t标题");
         for a in list {
@@ -1360,8 +1718,7 @@ async fn recordings(
       }
     }
     RecordingCommand::Sources { lesson_id } => {
-      let list = client.recording_sources(*lesson_id).await?;
-      let safe:Vec<_>=list.iter().map(|v|json!({"id":v["id"],"label":v["label"],"size":v["size"],"mute":v["mute"],"is_best_audio":v["is_best_audio"],"downloadable":v["download_url"].as_str().is_some_and(|s|!s.is_empty())})).collect();
+      let safe = safe_sources(client, *lesson_id).await?;
       if as_json || !view.aligned {
         json_output(&safe)?;
       } else {
@@ -1379,45 +1736,59 @@ async fn recordings(
         activity["type"] == "lesson",
         "请使用 recordings list 返回的录像活动 ID，而不是直播 ID"
       );
-      let videos: Vec<_> = client
-        .recording_sources(*lesson_id)
-        .await?
-        .into_iter()
-        .filter(|v| track.matches(v))
-        .collect();
-      ensure!(
-        !videos.is_empty(),
-        "没有找到所选机位；用 recordings sources 查看可用机位"
-      );
-      let mut results = Vec::new();
-      for video in videos {
-        let url = video["download_url"]
-          .as_str()
-          .filter(|s| !s.is_empty())
-          .context("平台未提供该机位的下载链接，可能未授权下载")?;
-        let url = url::Url::parse(url)?;
-        ensure!(
-          url.path().to_ascii_lowercase().ends_with(".mp4"),
-          "当前支持 RMS 提供的 MP4 下载；该流不是 MP4，不会尝试破解 DRM 或把播放列表保存为 MP4"
-        );
-        let title = safe_filename(&text(&activity, "title"));
-        let label = safe_filename(&text(&video, "label"));
-        let path = output
-          .join(lesson_id.to_string())
-          .join(safe_filename(&format!(
-            "{lesson_id}-{}-{label}-{title}.mp4",
-            text(&video, "id")
-          )));
-        let result = download(&client.http, url, &path, *overwrite, as_json).await?;
-        if !as_json {
-          println!("{}：{}", view.style.green("已下载"), result.path.display());
-        }
-        results.push(result);
-      }
-      if as_json {
-        json_output(&results)?;
-      }
+      download_recording(client, &activity, *track, output, *overwrite, as_json, view).await?;
     }
+  }
+  Ok(())
+}
+
+async fn download_recording(
+  client: &LmsClient,
+  activity: &Value,
+  track: Track,
+  output: &Path,
+  overwrite: bool,
+  as_json: bool,
+  view: View,
+) -> Result<()> {
+  let lesson_id = activity["id"].as_u64().context("录像活动缺少 ID")?;
+  let videos: Vec<_> = client
+    .recording_sources(lesson_id)
+    .await?
+    .into_iter()
+    .filter(|v| track.matches(v))
+    .collect();
+  ensure!(
+    !videos.is_empty(),
+    "没有找到所选机位；用 v 录像ID 查看可用机位"
+  );
+  let mut results = Vec::new();
+  for video in videos {
+    let url = video["download_url"]
+      .as_str()
+      .filter(|s| !s.is_empty())
+      .context("平台未提供该机位的下载链接，可能未授权下载")?;
+    let url = url::Url::parse(url)?;
+    ensure!(
+      url.path().to_ascii_lowercase().ends_with(".mp4"),
+      "当前支持 RMS 提供的 MP4 下载；该流不是 MP4，不会尝试破解 DRM 或把播放列表保存为 MP4"
+    );
+    let title = safe_filename(&text(activity, "title"));
+    let label = safe_filename(&text(&video, "label"));
+    let path = output
+      .join(lesson_id.to_string())
+      .join(safe_filename(&format!(
+        "{lesson_id}-{}-{label}-{title}.mp4",
+        text(&video, "id")
+      )));
+    let result = download(&client.http, url, &path, overwrite, as_json).await?;
+    if !as_json {
+      println!("{}：{}", view.style.green("已下载"), result.path.display());
+    }
+    results.push(result);
+  }
+  if as_json {
+    json_output(&results)?;
   }
   Ok(())
 }
@@ -1429,6 +1800,142 @@ mod tests {
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
   };
+
+  #[tokio::test]
+  async fn course_overview_populates_both_lists_and_routes_navigation() {
+    let server = MockServer::start().await;
+    for (url, body) in [
+      (
+        "/api/my-courses",
+        json!({"courses":[{"id":12,"name":"示例课"}]}),
+      ),
+      (
+        "/api/courses/12/homework-activities",
+        json!({"homework_activities":[{"id":3,"submitted":true},{"id":4,"submitted":false}],"total":2}),
+      ),
+      (
+        "/api/courses/12/activities",
+        json!({"activities":[{"id":5,"type":"material","uploads":[{"id":6,"name":"笔记.pdf"}]},{"id":7,"type":"lesson"}]}),
+      ),
+      (
+        "/api/activities/4",
+        json!({"id":4,"type":"homework","course_id":12}),
+      ),
+      (
+        "/api/course/activities/4/students/42/submission",
+        Value::Null,
+      ),
+      (
+        "/api/activities/7",
+        json!({"id":7,"type":"lesson","title":"录像一"}),
+      ),
+      ("/api/uploads/6/url", json!({"url":"/file"})),
+    ] {
+      Mock::given(method("GET"))
+        .and(path(url))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
+    }
+    Mock::given(path("/file"))
+      .respond_with(ResponseTemplate::new(200).set_body_bytes(b"test"))
+      .expect(1)
+      .mount(&server)
+      .await;
+    Mock::given(path("/api/lessons/7/player-url"))
+      .respond_with(ResponseTemplate::new(403))
+      .expect(2)
+      .mount(&server)
+      .await;
+    let client = LmsClient::for_test(server.uri().parse().unwrap(), 42).unwrap();
+    let lists = codes::Shared::default();
+    let parse = |args: &[&str]| {
+      shortcuts::parse(args.iter().map(Into::into).collect(), None, Some(&lists))
+        .unwrap()
+        .command
+    };
+    for args in [
+      &["c", "--all"][..],
+      &["c", "c0"],
+      &["hw", "h0"],
+      &["hw", "12"],
+      &["v", "c0"],
+    ] {
+      execute(&client, &parse(args), true, View::PLAIN, &lists)
+        .await
+        .unwrap();
+    }
+    for (code, id) in [("h0", 4), ("m0", 6), ("v0", 7)] {
+      assert_eq!(codes::parse(code, Some(&lists)).unwrap().id, id);
+    }
+    assert!(codes::parse("h1", Some(&lists)).is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let cmd = parse(&["d", "m0", "-o", dir.path().to_str().unwrap()]);
+    execute(&client, &cmd, true, View::PLAIN, &lists)
+      .await
+      .unwrap();
+    assert_eq!(
+      std::fs::read(dir.path().join("12/6-笔记.pdf")).unwrap(),
+      b"test"
+    );
+    for args in [["v", "v0"], ["d", "v0"]] {
+      let error = execute(&client, &parse(&args), true, View::PLAIN, &lists)
+        .await
+        .unwrap_err();
+      assert!(error.to_string().contains("403"));
+    }
+  }
+
+  #[tokio::test]
+  async fn uncached_numeric_targets_use_lms_namespaces_not_id_size() {
+    let server = MockServer::start().await;
+    Mock::given(path("/api/my-courses"))
+      .respond_with(ResponseTemplate::new(200).set_body_json(json!({"courses":[{"id":999999}]})))
+      .expect(3)
+      .mount(&server)
+      .await;
+    let client = LmsClient::for_test(server.uri().parse().unwrap(), 42).unwrap();
+    let lists = codes::Shared::default();
+    for (n, activity, expected) in [
+      ("999999", Kind::Recording, Kind::Course),
+      ("2", Kind::Homework, Kind::Homework),
+      ("3", Kind::Recording, Kind::Recording),
+    ] {
+      assert_eq!(
+        target_kind(&client, n.parse().unwrap(), activity, &lists)
+          .await
+          .unwrap(),
+        expected
+      );
+    }
+    Mock::given(path("/api/activities/6"))
+      .respond_with(ResponseTemplate::new(404))
+      .mount(&server)
+      .await;
+    for (url, data) in [
+      ("/api/uploads/6", json!({"id":6,"name":"doc.pdf"})),
+      ("/api/uploads/6/url", json!({"url":"/bytes"})),
+    ] {
+      Mock::given(path(url))
+        .respond_with(ResponseTemplate::new(200).set_body_json(data))
+        .expect(1)
+        .mount(&server)
+        .await;
+    }
+    Mock::given(path("/bytes"))
+      .respond_with(ResponseTemplate::new(200).set_body_bytes(b"pdf"))
+      .expect(1)
+      .mount(&server)
+      .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cmd = Cli::try_parse_from(["xjtulms", "d", "6", "-o", dir.path().to_str().unwrap()])
+      .unwrap()
+      .command;
+    execute(&client, &cmd, true, View::PLAIN, &lists)
+      .await
+      .unwrap();
+    assert_eq!(std::fs::read(dir.path().join("6-doc.pdf")).unwrap(), b"pdf");
+  }
 
   #[test]
   fn cli_contracts() {
@@ -1642,7 +2149,7 @@ mod tests {
     assert!(text.contains("\n  说明  操作系统 ch11 作业\n"));
     assert!(text.contains("\n  附件  9539582  作业.pdf  (1.09 MB)\n"));
     assert!(text.contains("\n  评分  尚未评阅\n"));
-    assert!(text.ends_with("\n完整数据：show 1789493 --json\n"));
+    assert!(text.ends_with("\n完整数据：hw 1789493 --json\n"));
     assert!(!text.contains("教师评语"));
     assert!(!text.contains('{'), "no raw JSON in the REPL view");
     // A score and a teacher comment replace "尚未评阅" and widen the labels.
@@ -1806,7 +2313,7 @@ mod tests {
     // Without course columns the first column is the assignment ID.
     let mut single = assignment_table(&list, false, utc("2026-11-26T08:00:00Z"));
     assert!(single.render(Style::PLAIN, None).starts_with("作业 ID"));
-    single.number_rows("操作码");
+    single.number_rows("操作码", Kind::Homework.prefix());
     let single = single.render(Style::PLAIN, None);
     // The first column is the operation code: the row number of the list.
     assert!(
@@ -1816,14 +2323,14 @@ mod tests {
         .unwrap()
         .starts_with("操作码  作业 ID")
     );
-    assert!(single.lines().nth(2).unwrap().starts_with("     0  1 "));
-    assert!(single.lines().nth(4).unwrap().starts_with("     2  3 "));
+    assert!(single.lines().nth(2).unwrap().starts_with("    h0  1 "));
+    assert!(single.lines().nth(4).unwrap().starts_with("    h2  3 "));
     let codes: Vec<_> = single
       .lines()
       .skip(2)
       .map(|line| line.split_whitespace().next().unwrap())
       .collect();
-    assert_eq!(codes, ["0", "1", "2"]);
+    assert_eq!(codes, ["h0", "h1", "h2"]);
   }
 
   #[test]

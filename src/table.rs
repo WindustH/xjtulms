@@ -286,10 +286,10 @@ impl Table {
     self.rows.push(row);
   }
 
-  pub fn number_rows(&mut self, header: &'static str) {
+  pub fn number_rows(&mut self, header: &'static str, prefix: char) {
     self.columns.insert(0, Column::right(header));
     for (i, row) in self.rows.iter_mut().enumerate() {
-      row.insert(0, Cell::emphasized(i.to_string(), Emphasis::Bold));
+      row.insert(0, Cell::emphasized(format!("{prefix}{i}"), Emphasis::Bold));
     }
   }
 
