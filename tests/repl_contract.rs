@@ -134,3 +134,13 @@ fn narrow_detailed_help_fits_with_and_without_color() {
     assert!(plain.lines().all(|line| line.width() < 34), "{plain}");
   }
 }
+
+#[test]
+fn quiz_help_and_typed_quiz_codes_work_in_repl() {
+  let out = repl("h quiz\nh quizzes show\nquizzes show 7 t0\nq\n");
+  let text = String::from_utf8_lossy(&out.stderr);
+  assert!(text.contains("[COURSE_ID]"));
+  assert!(text.contains("<QUIZ_ID>"));
+  assert!(text.contains("操作码 t0 没有对应的测验 ID"));
+  assert!(!text.contains("未登录"));
+}

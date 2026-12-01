@@ -1,3 +1,4 @@
+mod quizzes;
 mod repl;
 mod shortcuts;
 
@@ -129,6 +130,11 @@ REPL
     /// 覆盖已存在的文件
     #[arg(long)]
     overwrite: bool,
+  },
+  /// 课堂测验列表和详情（只读，不开始答题）
+  Quizzes {
+    #[command(subcommand)]
+    command: quizzes::QuizCommand,
   },
   /// 作业列表、详情、历史记录和正式提交
   #[command(alias = "homework")]
@@ -718,6 +724,7 @@ async fn execute(
         }
       }
     }
+    Command::Quizzes { command } => quizzes::run(client, command, codes, as_json, view).await?,
     Command::Upload { file } => {
       let result = client.upload(file).await?;
       if as_json {

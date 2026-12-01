@@ -32,6 +32,7 @@
 | 课程 | `GET /api/my-courses` | `courses[]`，学期为 `semester.id` |
 | 学期 | `GET /api/semesters` | `semesters[]`，`is_active=true` 表示当前学期 |
 | 课程活动 | `GET /api/courses/{id}/activities?sub_course_id=0` | `activities[]` |
+| 课堂测验列表和详情 | `GET /api/courses/{id}/exam-list?page=N&page_size=50` | `exams[]`, `pages`, `total`；详情在同一可见列表中按测验 ID 查找，不创建答题记录 |
 | 作业列表 | `GET /api/courses/{id}/homework-activities?page=N&page_size=50` | `homework_activities[]`, `pages`, `total` |
 | 活动详情 | `GET /api/activities/{id}` | `type`, `data`, `uploads` |
 | 个人最新提交 | `GET /api/course/activities/{id}/students/{uid}/submission` | 提交对象；不存在可为 404 |

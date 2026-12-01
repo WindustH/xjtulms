@@ -518,3 +518,25 @@ fn course_window_includes_start_and_end_days_and_uses_semester_code_when_name_mi
   }
   assert_eq!(semester_label(&course), "2026-2027 · 2026-1");
 }
+
+#[tokio::test]
+async fn quiz_query_reads_all_exam_list_pages_without_starting_an_attempt() {
+  let s = MockServer::start().await;
+  for (page, id) in [(1, 123), (2, 456)] {
+    Mock::given(method("GET"))
+      .and(path("/api/courses/7/exam-list"))
+      .and(query_param("page", page.to_string()))
+      .and(query_param("page_size", "50"))
+      .respond_with(
+        ResponseTemplate::new(200)
+          .set_body_json(json!({"exams":[{"id":id,"title":"课堂测验"}],"pages":2,"total":2})),
+      )
+      .expect(1)
+      .mount(&s)
+      .await;
+  }
+  let rows = client(&s).quizzes(7).await.unwrap();
+  assert_eq!(rows.len(), 2);
+  assert_eq!(rows[1]["id"], 456);
+  assert_eq!(s.received_requests().await.unwrap().len(), 2);
+}

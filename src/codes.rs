@@ -10,14 +10,16 @@ pub enum Kind {
   Homework,
   Material,
   Recording,
+  Quiz,
 }
 
 impl Kind {
-  const ALL: [Self; 4] = [
+  const ALL: [Self; 5] = [
     Self::Course,
     Self::Homework,
     Self::Material,
     Self::Recording,
+    Self::Quiz,
   ];
 
   fn index(self) -> usize {
@@ -31,6 +33,7 @@ impl Kind {
       Self::Homework => "作业 ID",
       Self::Material => "文件 ID",
       Self::Recording => "录像 ID",
+      Self::Quiz => "测验 ID",
     }
   }
 
@@ -41,6 +44,7 @@ impl Kind {
       Self::Homework => "hw",
       Self::Material => "m",
       Self::Recording => "v",
+      Self::Quiz => "quiz",
     }
   }
 
@@ -50,6 +54,7 @@ impl Kind {
       Self::Homework => 'h',
       Self::Material => 'm',
       Self::Recording => 'v',
+      Self::Quiz => 't',
     }
   }
 
@@ -90,7 +95,7 @@ pub fn parse(value: &str, codes: Option<&Shared>) -> Result<Selection, String> {
     .into_iter()
     .find(|k| value.starts_with(k.prefix()))
     .filter(|_| digits(&value[1..]))
-    .ok_or_else(|| format!("请输入数字 ID 或操作码，如 c0、h0、m0、v0：{value}"))?;
+    .ok_or_else(|| format!("请输入数字 ID 或操作码，如 c0、h0、m0、v0、t0：{value}"))?;
   let codes =
     codes.ok_or_else(|| format!("操作码 {value} 只能在 REPL 内使用，单条命令请传真实 ID"))?;
   let index = value[1..]
@@ -113,11 +118,11 @@ pub fn parse(value: &str, codes: Option<&Shared>) -> Result<Selection, String> {
   })
 }
 
-/// The ID lists of the four kinds, in the order the last query showed them.
+/// The ID lists of all kinds, in the order the last query showed them.
 #[derive(Debug, Default)]
 pub struct Codes {
-  lists: [Vec<u64>; 4],
-  fresh: [bool; 4],
+  lists: [Vec<u64>; 5],
+  fresh: [bool; 5],
   material_course: Option<u64>,
   session: Option<(std::path::PathBuf, u64)>,
 }

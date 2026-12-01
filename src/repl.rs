@@ -161,7 +161,15 @@ impl Highlighter for PromptStyle {
         out.push_str(&self.0.bold_cyan(token));
         command_position = matches!(
           token,
-          "xjtulms" | "h" | "?" | "help" | "assignments" | "homework" | "materials" | "recordings"
+          "xjtulms"
+            | "h"
+            | "?"
+            | "help"
+            | "quizzes"
+            | "assignments"
+            | "homework"
+            | "materials"
+            | "recordings"
         );
       } else {
         out.push_str(token);

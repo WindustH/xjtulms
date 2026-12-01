@@ -213,9 +213,25 @@ impl LmsClient {
       .await
   }
 
+  /// Student-visible exam metadata. Listing never opens a timed attempt.
+  pub async fn quizzes(&self, course: u64) -> Result<Vec<Value>> {
+    self
+      .paginated(&format!("/api/courses/{course}/exam-list"), "exams")
+      .await
+  }
+
+  pub async fn scoped_quizzes(&self, all: bool) -> Result<Vec<Value>> {
+    self.scoped_course_items(all, true).await
+  }
+
   /// Fetch assignments in the requested course scope, keeping server order and limiting concurrency.
   /// Fail explicitly rather than reporting a partial result as a complete list.
   pub async fn scoped_assignments(&self, all: bool) -> Result<Vec<Value>> {
+    self.scoped_course_items(all, false).await
+  }
+
+  async fn scoped_course_items(&self, all: bool, quizzes: bool) -> Result<Vec<Value>> {
+    let label = if quizzes { "测验" } else { "作业" };
     let mut courses = Vec::new();
     let mut seen = HashSet::new();
     for course in self.selected_courses(all).await? {
@@ -236,14 +252,19 @@ impl LmsClient {
     }
     let mut requests = stream::iter(courses.into_iter().enumerate().map(
       |(index, (id, name))| async move {
-        let mut list = self.assignments(id).await.with_context(|| {
+        let mut list = if quizzes {
+          self.quizzes(id).await
+        } else {
+          self.assignments(id).await
+        }
+        .with_context(|| {
           format!(
-            "读取课程 {id}（{}）作业失败；未返回不完整的全课程列表",
+            "读取课程 {id}（{}）{label}失败；未返回不完整的全课程列表",
             crate::model::terminal_text(&name)
           )
         })?;
         for activity in &mut list {
-          let object = activity.as_object_mut().context("作业列表条目不是对象")?;
+          let object = activity.as_object_mut().context("列表条目不是对象")?;
           object.insert("course_id".into(), json!(id));
           object.insert("course_name".into(), json!(name));
         }

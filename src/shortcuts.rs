@@ -51,6 +51,12 @@ pub const GROUPS: &[(&str, &[Shortcut])] = &[
         "<作业ID> -f <文件>",
         "提交作业，加 --dry-run 预览",
       ),
+      entry(
+        "quiz",
+        &["quizzes", "list"],
+        "[课程ID|c0]",
+        "列出课堂测验（只读）",
+      ),
       entry("up", &["upload"], "<文件>", "上传到个人资源库"),
     ],
   ),
@@ -88,6 +94,7 @@ fn bind_ids(cmd: clap::Command, lists: Option<&xjtulms::codes::Shared>) -> clap:
     let name = arg.get_id().as_str();
     let kind = match name {
       "course_id" => Kind::Course,
+      "quiz_id" => Kind::Quiz,
       "activity_id" => Kind::Homework,
       "id" => Kind::Material,
       "lesson_id" => Kind::Recording,
@@ -147,7 +154,14 @@ pub fn parse(
     leaf = sub;
   }
   let mut resolved = Vec::new();
-  for name in ["target", "course_id", "activity_id", "lesson_id", "id"] {
+  for name in [
+    "target",
+    "course_id",
+    "activity_id",
+    "quiz_id",
+    "lesson_id",
+    "id",
+  ] {
     if let Ok(Some(mut raw)) = leaf.try_get_raw(name) {
       if let Some(value) = raw
         .next()
